@@ -1,0 +1,11 @@
+# 本机 PATH 中的 `cc` 可能被同名包装脚本遮挡，这里显式指定系统编译器，
+# 保证 Rust 链接与 rusqlite 内置 SQLite 的 C 编译都使用 Apple clang。
+# x86_64 用于 script/package.sh 打包 Intel 与 Apple 芯片通用的版本。
+[target.aarch64-apple-darwin]
+linker = "/usr/bin/cc"
+
+[target.x86_64-apple-darwin]
+linker = "/usr/bin/cc"
+
+[env]
+CC = "/usr/bin/cc"

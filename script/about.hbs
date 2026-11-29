@@ -1,0 +1,30 @@
+agent-session-index 第三方组件许可
+
+本程序编译时包含下列第三方组件，各组件的版权归其作者所有，按各自的许可协议使用。
+后面附上各组件许可文件的原文，内容相同的只列一次，并注明适用的组件。
+
+另外三项不在下列清单中：
+- Rust 标准库：编译进本程序，按 MIT OR Apache-2.0 协议使用(https://github.com/rust-lang/rust)。
+- SQLite：经 libsqlite3-sys 编译进本程序，属于公有领域(public domain)。
+- 网页中各 agent 的图标：取自 SVG Logos(Gil Barbara，https://github.com/gilbarbara/logos)，CC0-1.0 授权；
+  Claude Code、Codex、OpenCode、Grok Build、Gemini CLI 的名称与图标是各自所有者的商标，本程序只用来标识对应的 agent。
+
+
+组件清单
+========
+{{#each crates}}
+{{this.package.name}} {{this.package.version}}  {{this.license}}{{#if this.package.repository}}  {{{this.package.repository}}}{{/if}}
+{{/each}}
+
+
+许可原文
+========
+{{#each licenses}}
+
+---------------------------------------------------------------------------
+{{{this.name}}}({{this.id}})
+适用于：{{#each this.used_by}}{{this.crate.name}} {{this.crate.version}}{{#unless @last}}、{{/unless}}{{/each}}
+---------------------------------------------------------------------------
+
+{{{this.text}}}
+{{/each}}

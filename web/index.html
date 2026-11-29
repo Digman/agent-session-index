@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="{{LANG}}" data-theme-setting="{{THEME}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="agent-session-index-token" content="{{TOKEN}}">
+<script>
+// 首屏绘制前确定浅色或深色：跟随系统时按系统设置，并在系统切换时跟着变。
+(function () {
+  var root = document.documentElement, dark = matchMedia('(prefers-color-scheme: dark)');
+  function apply() { var s = root.dataset.themeSetting; root.dataset.theme = s === 'light' || s === 'dark' ? s : (dark.matches ? 'dark' : 'light'); }
+  apply();
+  dark.addEventListener('change', apply);
+})();
+</script>
+<title>Agent 会话索引</title>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<div id="app"></div>
+<script type="module" src="/assets/app.js"></script>
+</body>
+</html>

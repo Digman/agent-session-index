@@ -1,0 +1,17 @@
+# 编译产物与打包结果(script/package.sh 输出到 target/dist/)
+/target/
+
+# 本机开发过程记录，含本机路径，不进仓库：
+# impeccable 的评审快照与缓存、superpowers 的执行记录
+/.impeccable/
+/.superpowers/
+
+# 只在本机使用的开发资料，不进仓库：给 AI 编码助手的说明、开发方案与计划、
+# 设计工具的产品与视觉说明，以及扫描本机真实会话的统计脚本
+/CLAUDE.md
+/docs/superpowers/
+/PRODUCT.md
+/DESIGN.md
+/examples/
+
+.DS_Store

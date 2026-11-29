@@ -1,0 +1,9 @@
+# cargo-about 配置：script/package.sh 用它生成发布包中的第三方组件许可清单。
+# 只统计编译进程序的依赖(不含测试与编译期依赖)，两个目标与打包时一致。
+# accepted 是允许的协议；新增依赖用了不在其中的协议时生成失败，需要先确认该协议能否随程序分发。
+accepted = ["MIT", "Apache-2.0", "Unlicense", "Zlib", "BSD-3-Clause", "BSL-1.0", "Unicode-3.0"]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# 跳过本项目自身(Cargo.toml 中 publish = false)，清单只列第三方组件。
+private = { ignore = true }

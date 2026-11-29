@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <style>
+    .case { fill: #29405a; }
+    .leaf { fill: #d5e5f9; }
+    .date { fill: #29405a; }
+    .today { fill: #f5f8fc; stroke: #29405a; stroke-width: .55; }
+    @media (prefers-color-scheme: dark) {
+      .case { fill: #a2c1e5; }
+      .leaf { fill: #daeafe; }
+      .date { fill: #344d69; }
+      .today { fill: #f5f8fc; stroke: #344d69; }
+    }
+  </style>
+  <rect class="case" x="2" y="3" width="12" height="11" rx="1.6"/>
+  <rect class="case" x="4" y="1.5" width="1.75" height="4" rx=".8"/>
+  <rect class="case" x="10.25" y="1.5" width="1.75" height="4" rx=".8"/>
+  <path class="leaf" d="M3.25 6.75h9.5v6h-9.5z"/>
+  <path class="date" d="M4.35 7.7h1.4v1.4h-1.4zm2.95 0h1.4v1.4H7.3zm2.95 0h1.4v1.4h-1.4zm-5.9 2.75h1.4v1.4h-1.4zm5.9 0h1.4v1.4h-1.4z"/>
+  <rect class="today" x="7.15" y="10.3" width="1.7" height="1.7" rx=".15"/>
+</svg>

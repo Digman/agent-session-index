@@ -1,0 +1,27 @@
+[package]
+name = "agent-session-index"
+version = "1.0.0"
+edition = "2024"
+description = "本机 AI Agent 会话管理：导入、搜索、恢复、导出、清理与跨 agent 接续"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+clap = { version = "4", features = ["derive"] }
+percent-encoding = "2"
+rand = "0.10"
+rusqlite = { version = "0.43", features = ["bundled"] }
+rust-embed = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shlex = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+toml = "1"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }

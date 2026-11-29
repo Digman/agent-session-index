@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">Agent 会话索引 · 翻页日历</title>
+  <rect x="61" y="93" width="390" height="363" rx="53" fill="#a3c0e1"/>
+  <rect x="66" y="98" width="380" height="351" rx="48" fill="#29405a"/>
+  <path d="M105 207h302v200a15 15 0 0 1-15 15H120a15 15 0 0 1-15-15z" fill="#819fc0"/>
+  <path d="M105 210h302v143l-44 48H120a15 15 0 0 1-15-15z" fill="#d5e5f9"/>
+  <path d="M363 401v-35a13 13 0 0 1 13-13h31z" fill="#f5f8fc"/>
+  <path d="M114 201h284" stroke="#516984" stroke-width="3"/>
+  <rect x="139" y="55" width="42" height="104" rx="21" fill="#a3c0e1"/>
+  <rect x="331" y="55" width="42" height="104" rx="21" fill="#a3c0e1"/>
+  <rect x="145" y="60" width="30" height="93" rx="15" fill="#29405a"/>
+  <rect x="337" y="60" width="30" height="93" rx="15" fill="#29405a"/>
+  <path d="M147 241h218M147 319h218" stroke="#b3cae5" stroke-width="2"/>
+  <g fill="#29405a">
+    <rect x="140" y="258" width="40" height="35" rx="4"/>
+    <rect x="236" y="258" width="40" height="35" rx="4"/>
+    <rect x="332" y="258" width="40" height="35" rx="4"/>
+    <rect x="140" y="337" width="40" height="35" rx="4"/>
+    <rect x="332" y="337" width="40" height="35" rx="4"/>
+  </g>
+  <rect x="228" y="329" width="56" height="51" rx="5" fill="#f5f8fc" stroke="#29405a" stroke-width="4"/>
+  <path d="M246 354h20" stroke="#517194" stroke-width="4" stroke-linecap="round"/>
+</svg>
