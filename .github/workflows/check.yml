@@ -41,3 +41,7 @@ jobs:
         run: |
           node --check web/app.js
           node script/check-i18n.mjs
+
+      - name: Raycast 扩展测试
+        working-directory: raycast
+        run: npm ci && npm test

@@ -320,7 +320,7 @@ export const EN = {
   'Script Filter 代码': 'Script Filter script',
   'Run Script 代码': 'Run Script script',
   'Raycast 扩展': 'Raycast extension',
-  '要在 Raycast 中直接列出会话并恢复，可以写一个 Raycast 扩展，用下面两个函数调用接口：输入变化时调用 `searchSessions`，回车时调用 `launchSession`。Raycast 扩展中的 fetch 不带 Origin 请求头，可以直接调用写接口。': 'To list and resume sessions right in Raycast, write a Raycast extension that calls the API with the two functions below: `searchSessions` as the input changes and `launchSession` on Return. fetch in Raycast extensions sends no Origin header, so write requests work directly.',
+  '本项目仓库的 `raycast/` 目录有现成的 Raycast 扩展，可以搜索、恢复和 fork 会话，安装方法见 README。要自己写扩展时，可以参考下面两个函数：输入变化时调用 `searchSessions`，回车时调用 `launchSession`。Raycast 扩展中的 fetch 不带 Origin 请求头，可以直接调用写接口。': 'The `raycast/` folder in this repository has a ready-made Raycast extension that searches, resumes and forks sessions; see the README for how to install it. To write your own extension, use the two functions below: `searchSessions` as the input changes and `launchSession` on Return. fetch in Raycast extensions sends no Origin header, so write requests work directly.',
   'Raycast 扩展代码(TypeScript)': 'Raycast extension code (TypeScript)',
   '命令行示例': 'Command-line examples',
   '以下命令在 zsh 或 bash 中执行，fish 不支持其中的变量写法。把“{id}”换成实际的 native_id。': 'Run these commands in zsh or bash; fish does not support the variable syntax used here. Replace “{id}” with the actual native_id.',

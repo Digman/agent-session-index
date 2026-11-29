@@ -61,6 +61,20 @@ cargo build --release
 
 关于 Gemini CLI：Gemini CLI 每次启动都会按保留期自动清理旧会话。为避免恢复时删掉历史数据，只有你在 Gemini 的设置中把 `general.sessionRetention.enabled` 设为 `false` 后，本工具才会启动 Gemini 恢复会话；本工具不会替你修改 agent 的配置。
 
+## Raycast 扩展
+
+仓库的 `raycast/` 目录是配套的 Raycast 扩展：在 Raycast 中搜索会话，回车在终端中恢复，⌘⇧F fork，⌘O 在网页中查看。界面语言跟随服务的语言设置。
+
+需要先运行本服务，并安装 [Node.js](https://nodejs.org/)：
+
+```sh
+cd raycast
+npm install
+npm run dev
+```
+
+看到 `built extension successfully` 后按 Ctrl+C 结束，扩展会保留在 Raycast 中，命令名为 “Search Agent Sessions”，也可以输入“会话”找到它。服务不在默认地址 `http://127.0.0.1:7788` 时，在扩展设置的 Service URL 中修改。
+
 ## 数据与安全
 
 - 配置文件：`~/.config/agent-session-index/config.toml`；索引与回收区：`~/.local/share/agent-session-index/`。设置环境变量 `AGENT_SESSION_INDEX_HOME` 后，两者都放在该目录下。

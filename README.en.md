@@ -59,6 +59,20 @@ By default the interface follows the preferred language of macOS: Chinese when i
 
 About Gemini CLI: Gemini CLI cleans up old sessions by its retention period every time it starts. To avoid deleting history when resuming, this tool starts Gemini to resume a session only after you set `general.sessionRetention.enabled` to `false` in Gemini's settings; it never changes agent settings for you.
 
+## Raycast extension
+
+The `raycast/` folder holds the companion Raycast extension: search sessions in Raycast, press Return to resume one in the terminal, ⌘⇧F to fork it, or ⌘O to open it in the web page. Its language follows the service's language setting.
+
+Run the service first and install [Node.js](https://nodejs.org/), then:
+
+```sh
+cd raycast
+npm install
+npm run dev
+```
+
+Once you see `built extension successfully`, press Ctrl+C; the extension stays in Raycast as “Search Agent Sessions”. If the service is not at the default `http://127.0.0.1:7788`, change Service URL in the extension preferences.
+
 ## Data and security
 
 - Config file: `~/.config/agent-session-index/config.toml`. Index and trash: `~/.local/share/agent-session-index/`. When the `AGENT_SESSION_INDEX_HOME` environment variable is set, both live under that directory.

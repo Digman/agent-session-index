@@ -1,0 +1,60 @@
+{
+  "$schema": "https://www.raycast.com/schemas/extension.json",
+  "name": "agent-session-index",
+  "title": "Agent Session Index",
+  "description": "Search, resume and fork local AI coding agent sessions (Claude Code, Codex, OpenCode, Grok Build, Gemini CLI) through the Agent Session Index service running on your Mac.",
+  "icon": "extension-icon.png",
+  "author": "jason213",
+  "license": "MIT",
+  "categories": [
+    "Developer Tools"
+  ],
+  "commands": [
+    {
+      "name": "search-sessions",
+      "title": "Search Agent Sessions",
+      "subtitle": "Agent Session Index",
+      "description": "Search your local AI coding agent sessions, then resume or fork one in the terminal, or open it in the web page.",
+      "mode": "view",
+      "keywords": [
+        "会话",
+        "agent 会话",
+        "会话索引",
+        "claude",
+        "codex",
+        "opencode",
+        "grok",
+        "gemini"
+      ],
+      "preferences": [
+        {
+          "name": "serviceUrl",
+          "title": "Service URL",
+          "description": "Address of the local Agent Session Index service. Only 127.0.0.1 or localhost is allowed.",
+          "type": "textfield",
+          "required": false,
+          "default": "http://127.0.0.1:7788"
+        }
+      ]
+    }
+  ],
+  "dependencies": {
+    "@raycast/api": "^1.84.8",
+    "@raycast/utils": "^1.17.0"
+  },
+  "devDependencies": {
+    "@raycast/eslint-config": "^1.0.11",
+    "@types/node": "20.8.10",
+    "@types/react": "18.3.3",
+    "eslint": "^8.57.0",
+    "prettier": "^3.3.3",
+    "typescript": "^5.4.5"
+  },
+  "scripts": {
+    "build": "ray build",
+    "dev": "ray develop",
+    "fix-lint": "ray lint --fix",
+    "lint": "ray lint",
+    "test": "tsc --outDir .test-build && COMPILED_DIR=$PWD/.test-build node --test tests/*.test.js"
+  }
+}

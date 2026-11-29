@@ -1595,7 +1595,7 @@ function apiPage(main) {
     codeBlock(t('Run Script 代码'), alfredRun(base)),
 
     h('h2', { text: t('Raycast 扩展') }),
-    lead(t('要在 Raycast 中直接列出会话并恢复，可以写一个 Raycast 扩展，用下面两个函数调用接口：输入变化时调用 `searchSessions`，回车时调用 `launchSession`。Raycast 扩展中的 fetch 不带 Origin 请求头，可以直接调用写接口。')),
+    lead(t('本项目仓库的 `raycast/` 目录有现成的 Raycast 扩展，可以搜索、恢复和 fork 会话，安装方法见 README。要自己写扩展时，可以参考下面两个函数：输入变化时调用 `searchSessions`，回车时调用 `launchSession`。Raycast 扩展中的 fetch 不带 Origin 请求头，可以直接调用写接口。')),
     codeBlock(t('Raycast 扩展代码(TypeScript)'), raycastClient(base)),
 
     h('h2', { text: t('命令行示例') }),
