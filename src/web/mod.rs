@@ -13,7 +13,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use rust_embed::RustEmbed;
 
 use crate::config::{Config, Paths};
@@ -94,6 +94,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/sessions/{agent}/{id}/export", get(api::export))
         .route("/api/sessions/{agent}/{id}/handoff", post(api::handoff))
         .route("/api/sessions/{agent}/{id}/trash", post(api::trash))
+        .route("/api/sessions/{agent}/{id}/alias", put(api::set_alias))
         .route("/api/cleanup/preview", post(api::cleanup_preview))
         .route("/api/cleanup/apply", post(api::cleanup_apply))
         .route("/api/trash", get(api::trash_list).delete(api::trash_clear))
@@ -183,7 +184,14 @@ fn open_in_browser(url: &str) {
 /// 端口已被另一个 agent-session-index 占用时(例如再次双击运行)只打开页面并正常退出。
 pub async fn serve(port_override: Option<u16>, open_browser: bool) -> Result<()> {
     let paths = Paths::resolve();
-    let config = Config::load(&paths.config_file)?;
+    let mut config = Config::load(&paths.config_file)?;
+    // 第一次运行还没有配置文件：默认终端选一个已安装的，用户在设置页改过后才写入配置文件。
+    if !paths.config_file.exists() {
+        let path_env = std::env::var_os("PATH").unwrap_or_default();
+        // cmux 会在它的终端里设置 CMUX_SOCKET_PATH；有它说明本服务是在 cmux 中启动的，cmux 才允许连接。
+        let inside_cmux = std::env::var_os("CMUX_SOCKET_PATH").is_some();
+        config.terminal = crate::launch::terminal::pick_default_terminal(&path_env, &crate::launch::terminal::app_dirs(), inside_cmux);
+    }
     crate::i18n::set_lang(config.language.resolve());
     let port = port_override.unwrap_or(config.port);
     let url = format!("http://127.0.0.1:{port}/");

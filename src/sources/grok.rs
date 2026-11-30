@@ -11,6 +11,8 @@ use crate::model::{Agent, Block, Detection, Message, ParsedSession, Role, Sessio
 use crate::trash::TrashPlan;
 
 const TITLE_FROM_PROMPT_CHARS: usize = 80;
+/// 以用户身份写入、实为 Grok Build 补充的环境信息的开头；这些消息记为系统消息。
+const INJECTED_PREFIXES: [&str; 1] = ["<user_info>"];
 
 /// Grok Build 数据源。
 pub struct GrokSource {
@@ -129,7 +131,8 @@ fn history_message(v: &Value) -> Option<Message> {
             if text.trim().is_empty() {
                 return None;
             }
-            let role = if v["synthetic_reason"].is_null() { Role::User } else { Role::System };
+            let injected = INJECTED_PREFIXES.iter().any(|p| text.trim_start().starts_with(p));
+            let role = if v["synthetic_reason"].is_null() && !injected { Role::User } else { Role::System };
             (role, vec![Block::Text { text }])
         }
         "assistant" => {
@@ -251,6 +254,19 @@ pub(crate) mod tests {
         assert_eq!(s.meta.user_message_count, 1);
         assert_eq!(s.meta.first_prompt, "真正的提问");
         assert_eq!(s.messages[0].role, Role::System);
+    }
+
+    #[test]
+    fn user_info_is_system() {
+        let dir = tempfile::tempdir().unwrap();
+        make_session(dir.path(), "01a1", summary("01a1"), &[
+            json!({"type":"user","content":[{"type":"text","text":"<user_info>\nOS Version: macos\n</user_info>"}]}),
+            json!({"type":"user","content":[{"type":"text","text":"<user_query>真问题</user_query>"}]}),
+        ]);
+        let s = load_one(dir.path());
+        assert_eq!(s.messages[0].role, Role::System);
+        assert_eq!(s.messages[1].role, Role::User);
+        assert_eq!(s.meta.user_message_count, 1);
     }
 
     #[test]

@@ -16,7 +16,9 @@ const {
   parseToken,
   searchSessions,
   searchUrl,
+  setAlias,
   shortPath,
+  syncSources,
   webUrl,
   parseLang,
 } = require(path.join(compiledDir, "api.js"));
@@ -189,6 +191,45 @@ test("launch_fork_sends_fork_true_and_retries_once", async () => {
     assert.equal(posts.length, 2);
     assert.deepEqual(JSON.parse(posts[0].body), { dry_run: false, fork: true });
     assert.deepEqual(JSON.parse(posts[1].body), { dry_run: false, fork: true });
+  } finally {
+    await svc.close();
+  }
+});
+
+test("syncSources waits for the sync with the token and returns per-source results", async () => {
+  const last = {
+    claude: { agent: "claude", scanned: 3, updated: 2, missing: 0, errors: [] },
+    codex: { agent: "codex", scanned: 5, updated: 0, missing: 1, errors: ["读取失败"] },
+  };
+  const svc = await fakeService((req) => {
+    if (req.url === "/") return [200, page("tok")];
+    return [200, { running: false, current: null, done: 0, total: 0, last }];
+  });
+  try {
+    const reports = await syncSources(svc.base);
+    assert.deepEqual(reports, Object.values(last));
+    const post = svc.requests.find((q) => q.method === "POST");
+    assert.equal(post.url, "/api/sync");
+    assert.deepEqual(JSON.parse(post.body), { wait: true });
+    assert.equal(post.headers["x-agent-session-index-token"], "tok");
+  } finally {
+    await svc.close();
+  }
+});
+
+test("setAlias sends PUT with the token and returns the saved alias", async () => {
+  const svc = await fakeService((req, body) => {
+    if (req.url === "/") return [200, page("tok")];
+    const alias = JSON.parse(body).alias.trim();
+    return [200, { alias: alias || null }];
+  });
+  try {
+    assert.equal(await setAlias(svc.base, "claude", "c/1", "  回复老板  "), "回复老板");
+    assert.equal(await setAlias(svc.base, "claude", "c/1", ""), null);
+    const put = svc.requests.find((q) => q.method === "PUT");
+    assert.equal(put.url, "/api/sessions/claude/c%2F1/alias");
+    assert.deepEqual(JSON.parse(put.body), { alias: "  回复老板  " });
+    assert.equal(put.headers["x-agent-session-index-token"], "tok");
   } finally {
     await svc.close();
   }

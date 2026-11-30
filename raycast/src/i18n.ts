@@ -31,7 +31,6 @@ const EN: Record<string, string | ((v: Vars) => string)> = {
   "共 {n} 个会话，按最后更新排序": ({ n }) => `${n1(n, "session", "sessions")}, most recently updated first`,
   没有匹配的会话: "No matching sessions",
   还没有会话: "No sessions yet",
-  换个关键词试试: "Try other keywords",
   "在 Agent 会话索引网页的“数据源”页导入会话":
     "Import sessions on the Sources page of the Agent Session Index web page",
   无法搜索会话: "Could not search sessions",
@@ -42,6 +41,23 @@ const EN: Record<string, string | ((v: Vars) => string)> = {
   复制恢复命令: "Copy Resume Command",
   复制工作目录: "Copy Working Directory",
   "复制会话 ID": "Copy Session ID",
+  起别名: "Add Alias",
+  改别名: "Edit Alias",
+  别名: "Alias",
+  原标题: "Original Title",
+  保存别名: "Save Alias",
+  别名已保存: "Alias saved",
+  别名已删除: "Alias removed",
+  保存别名失败: "Could not save the alias",
+  给这个会话起个好记的名字: "Give this session a name you will remember",
+  "最多 80 个字。别名只保存在 Agent 会话索引中，不改动 agent 的会话；清空后保存即删除别名。":
+    "Up to 80 characters. The alias is stored only in Agent Session Index and does not change the agent's session. Clear it and save to remove the alias.",
+  刷新数据源: "Refresh Sources",
+  "正在刷新数据源…": "Refreshing sources…",
+  "数据源已刷新，更新了 {n} 个会话": ({ n }) => `Sources refreshed; ${n1(n, "session", "sessions")} updated`,
+  "数据源已刷新，{n} 个数据源有错误": ({ n }) => `Sources refreshed; ${n1(n, "source has", "sources have")} errors`,
+  刷新数据源失败: "Could not refresh sources",
+  "换个关键词试试，或按 ⌘R 刷新数据源": "Try other keywords, or press ⌘R to refresh sources",
 
   // 恢复与 fork 的结果提示
   "正在恢复会话…": "Resuming session…",

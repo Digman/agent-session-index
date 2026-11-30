@@ -1,14 +1,57 @@
 //! 四种终端启动器(方案 10.2)。启动后都要把终端切到前台。动态值只通过 `osascript` 的 argv
 //! 或 `/bin/sh -c` 的位置参数传递，不拼进脚本源码。
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
-use super::PreparedLaunch;
+use super::{PreparedLaunch, is_executable, resolve_bin};
 use crate::config::Terminal;
+use crate::i18n::tr;
 
 const OSASCRIPT: &str = "/usr/bin/osascript";
+
+/// cmux 命令行程序在应用包内的相对位置；Homebrew 等装到 PATH 中的 `cmux` 也是指向它的链接。
+const CMUX_CLI_IN_APP: &str = "cmux.app/Contents/Resources/bin/cmux";
+
+/// 查找终端应用的目录：`/Applications` 与 `~/Applications`。
+pub fn app_dirs() -> Vec<PathBuf> {
+    vec![PathBuf::from("/Applications"), crate::config::home_dir().join("Applications")]
+}
+
+/// 查找 cmux 命令行程序：先在 `path_env` 中找，再到 `app_dirs` 下的 cmux 应用包内找。
+/// 后台服务的 PATH 常常不含 cmux 的命令行入口，只装了应用也要能用。
+pub fn find_cmux(path_env: &OsStr, app_dirs: &[PathBuf]) -> Result<PathBuf> {
+    if let Ok(found) = resolve_bin("cmux", path_env, "cmux") {
+        return Ok(found);
+    }
+    app_dirs.iter().map(|d| d.join(CMUX_CLI_IN_APP)).find(|p| is_executable(p)).ok_or_else(|| {
+        anyhow!(tr("找不到 cmux 的命令行程序，请确认已安装 cmux", "Cannot find the cmux command-line program. Make sure cmux is installed."))
+    })
+}
+
+/// 终端不能用的原因，能用时为 None。终端(Terminal.app)随系统安装，始终可用；
+/// iTerm2、Ghostty 看 `app_dirs` 下是否有应用，cmux 看能否找到命令行程序。
+pub fn terminal_problem(terminal: Terminal, path_env: &OsStr, app_dirs: &[PathBuf]) -> Option<String> {
+    let installed = |app: &str| app_dirs.iter().any(|d| d.join(app).is_dir());
+    match terminal {
+        Terminal::Terminal => None,
+        Terminal::Iterm2 => (!installed("iTerm.app")).then(|| tr("没有找到 iTerm2，请先安装", "iTerm2 was not found. Install it first.").to_string()),
+        Terminal::Ghostty => (!installed("Ghostty.app")).then(|| tr("没有找到 Ghostty，请先安装", "Ghostty was not found. Install it first.").to_string()),
+        Terminal::Cmux => find_cmux(path_env, app_dirs).err().map(|e| e.to_string()),
+    }
+}
+
+/// 第一次运行(还没有配置文件)时的默认终端：按 cmux、iTerm2、Ghostty 的顺序取第一个可用的，都不可用时用终端。
+/// cmux 默认只允许在 cmux 里启动的程序控制它，所以 `inside_cmux`(本服务是否在 cmux 中启动)为 false 时不选 cmux。
+pub fn pick_default_terminal(path_env: &OsStr, app_dirs: &[PathBuf], inside_cmux: bool) -> Terminal {
+    [Terminal::Cmux, Terminal::Iterm2, Terminal::Ghostty]
+        .into_iter()
+        .filter(|t| inside_cmux || *t != Terminal::Cmux)
+        .find(|t| terminal_problem(*t, path_env, app_dirs).is_none())
+        .unwrap_or(Terminal::Terminal)
+}
 
 /// Terminal.app：新窗口执行命令。argv：命令。
 const TERMINAL_SCRIPT: &str = r#"on run argv
@@ -47,10 +90,21 @@ const GHOSTTY_SCRIPT: &str = r#"on run argv
 end run"#;
 
 /// cmux：新建并选中工作区，成功后把 cmux 切到前台，用户才能直接看到恢复的会话。
-/// `--focus` 只在 cmux 内切换工作区，不会激活 App，所以还要 `open -b`。
-/// 经 `/bin/sh -c` 执行，动态值作为位置参数传入。argv：cmux 路径、工作目录、命令、标题。
-const CMUX_SCRIPT: &str =
-    r#""$0" new-workspace --cwd "$1" --command "$2" --name "$3" --focus true && exec /usr/bin/open -b com.cmuxterm.app"#;
+/// 命令行程序要连上正在运行的应用才能新建工作区，所以先用 `ping` 检查；连不上时在后台打开应用(打开失败立即报错)，
+/// 每 0.2 秒检查一次，从打开起最多等 10 秒。仍连不上时输出说明和 cmux 自己的原话：可能是应用没起来，
+/// 也可能是 cmux 只允许在它里面启动的程序控制它(默认设置)，原话按 cmux 的界面语言显示，这里不解析。
+/// `--focus` 只在 cmux 内切换工作区，不会激活 App，所以最后还要 `open -b`。
+/// 经 `/bin/sh -c` 执行，动态值作为位置参数传入。argv：cmux 路径、工作目录、命令、标题、open 程序、连不上时的说明。
+const CMUX_SCRIPT: &str = r#"cmux="$0" open_app="$4" unreachable="$5"
+if ! err=$("$cmux" ping 2>&1 >/dev/null); then
+  "$open_app" -g -b com.cmuxterm.app || { printf '%s\n' "$unreachable" >&2; exit 1; }
+  end=$(( $(/bin/date +%s) + 10 ))
+  until err=$("$cmux" ping 2>&1 >/dev/null); do
+    if [ "$(/bin/date +%s)" -ge "$end" ]; then printf '%s\n%s\n' "$unreachable" "$err" >&2; exit 1; fi
+    sleep 0.2
+  done
+fi
+"$cmux" new-workspace --cwd "$1" --command "$2" --name "$3" --focus true && exec "$open_app" -b com.cmuxterm.app"#;
 
 /// 生成启动终端的程序与参数；`cmux_bin` 为已解析的 cmux 路径，仅 cmux 使用。
 pub fn terminal_invocation(
@@ -73,7 +127,20 @@ pub fn terminal_invocation(
         Terminal::Ghostty => osascript(GHOSTTY_SCRIPT, vec![cwd, cmd]),
         Terminal::Cmux => (
             PathBuf::from("/bin/sh"),
-            vec!["-c".to_string(), CMUX_SCRIPT.to_string(), cmux_bin.to_string_lossy().into_owned(), cwd, cmd, title.to_string()],
+            vec![
+                "-c".to_string(),
+                CMUX_SCRIPT.to_string(),
+                cmux_bin.to_string_lossy().into_owned(),
+                cwd,
+                cmd,
+                title.to_string(),
+                "/usr/bin/open".to_string(),
+                tr(
+                    "连不上 cmux：可能是 cmux 还没启动，也可能是 cmux 只允许在它里面启动的程序控制它(默认设置)。请打开 cmux 并在 cmux 中启动本服务，或在“设置”中改用其他终端",
+                    "Cannot reach cmux: it may not be running, or it only lets programs started inside cmux control it (the default). Open cmux and start this service inside cmux, or choose another terminal in Settings",
+                )
+                .to_string(),
+            ],
         ),
     }
 }
@@ -152,9 +219,10 @@ mod tests {
         let (program, args) = terminal_invocation(Terminal::Cmux, &prepared(), Path::new("/work/x"), "会话标题", Path::new("/opt/cmux"));
         assert_eq!(program, PathBuf::from("/bin/sh"));
         assert_eq!(args[0], "-c");
-        assert!(args[1].contains("--focus true") && args[1].contains("open -b com.cmuxterm.app"), "{}", args[1]);
+        assert!(args[1].contains("--focus true") && args[1].contains("-b com.cmuxterm.app"), "{}", args[1]);
         assert!(!args[1].contains("/work/") && !args[1].contains("/data/launch") && !args[1].contains("/opt/cmux"), "脚本源码不得包含动态值");
-        assert_eq!(args[2..], ["/opt/cmux", "/work/x", "/bin/sh /data/launch/0123456789abcdef.sh", "会话标题"].map(String::from));
+        assert_eq!(args[2..6], ["/opt/cmux", "/work/x", "/bin/sh /data/launch/0123456789abcdef.sh", "会话标题"].map(String::from));
+        assert_eq!(args[6], "/usr/bin/open");
     }
 
     /// 替身 cmux 记录收到的参数后失败，`&&` 之后切到前台的步骤不会执行。
@@ -163,7 +231,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("args.txt");
         let stub = dir.path().join("cmux");
-        std::fs::write(&stub, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 7\n", log.display())).unwrap();
+        // ping 表示 cmux 已在运行；其他命令记录参数后失败。
+        std::fs::write(&stub, format!("#!/bin/sh\n[ \"$1\" = ping ] && exit 0\nprintf '%s\\n' \"$@\" > '{}'\nexit 7\n", log.display())).unwrap();
         std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let cwd = Path::new("/work/it's \"quoted\" $HOME");
         let title = "标题 $(echo 注入) `x`";
@@ -172,6 +241,115 @@ mod tests {
         let got = std::fs::read_to_string(&log).unwrap();
         let expected = ["new-workspace", "--cwd", cwd.to_str().unwrap(), "--command", "/bin/sh /data/launch/0123456789abcdef.sh", "--name", title, "--focus", "true"];
         assert_eq!(got.lines().collect::<Vec<_>>(), expected);
+    }
+
+    /// 在临时应用目录下建一个应用；`cli` 为 true 时同时放入可执行的 cmux 命令行程序。
+    fn fake_app(dir: &Path, name: &str, cli: bool) {
+        let bin = dir.join(name).join("Contents/Resources/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        if cli {
+            let p = bin.join("cmux");
+            std::fs::write(&p, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn find_cmux_prefers_path_then_app_bundle() {
+        let path_dir = tempfile::tempdir().unwrap();
+        let apps = tempfile::tempdir().unwrap();
+        let app_dirs = [apps.path().to_path_buf()];
+        let err = find_cmux(std::ffi::OsStr::new(""), &app_dirs).unwrap_err();
+        assert!(err.to_string().contains("请确认已安装 cmux"), "{err}");
+        fake_app(apps.path(), "cmux.app", true);
+        assert_eq!(find_cmux(std::ffi::OsStr::new(""), &app_dirs).unwrap(), apps.path().join("cmux.app/Contents/Resources/bin/cmux"));
+        let on_path = path_dir.path().join("cmux");
+        std::fs::write(&on_path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&on_path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert_eq!(find_cmux(path_dir.path().as_os_str(), &app_dirs).unwrap(), on_path);
+    }
+
+    #[test]
+    fn terminal_problem_checks_apps() {
+        let apps = tempfile::tempdir().unwrap();
+        fake_app(apps.path(), "iTerm.app", false);
+        let app_dirs = [apps.path().to_path_buf()];
+        let empty = std::ffi::OsStr::new("");
+        assert_eq!(terminal_problem(Terminal::Terminal, empty, &app_dirs), None);
+        assert_eq!(terminal_problem(Terminal::Iterm2, empty, &app_dirs), None);
+        assert!(terminal_problem(Terminal::Ghostty, empty, &app_dirs).is_some_and(|e| e.contains("Ghostty")));
+        assert!(terminal_problem(Terminal::Cmux, empty, &app_dirs).is_some_and(|e| e.contains("cmux")));
+    }
+
+    #[test]
+    fn pick_default_prefers_cmux_then_iterm_then_ghostty() {
+        let apps = tempfile::tempdir().unwrap();
+        let app_dirs = [apps.path().to_path_buf()];
+        let empty = std::ffi::OsStr::new("");
+        assert_eq!(pick_default_terminal(empty, &app_dirs, true), Terminal::Terminal);
+        fake_app(apps.path(), "Ghostty.app", false);
+        assert_eq!(pick_default_terminal(empty, &app_dirs, true), Terminal::Ghostty);
+        fake_app(apps.path(), "iTerm.app", false);
+        assert_eq!(pick_default_terminal(empty, &app_dirs, true), Terminal::Iterm2);
+        fake_app(apps.path(), "cmux.app", true);
+        assert_eq!(pick_default_terminal(empty, &app_dirs, true), Terminal::Cmux);
+    }
+
+    /// 写一个可执行的替身脚本。
+    fn stub(path: &Path, body: &str) {
+        std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+
+    /// cmux 没在运行时(ping 失败)先在后台打开应用，等 ping 成功再新建工作区，最后切到前台；已在运行时不再打开。
+    #[test]
+    fn cmux_starts_app_when_not_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, running) = (dir.path().join("log.txt"), dir.path().join("running"));
+        let cmux = dir.path().join("cmux");
+        stub(&cmux, &format!(
+            "if [ \"$1\" = ping ]; then [ -f '{r}' ]; exit $?; fi\nprintf 'cmux %s\\n' \"$1\" >> '{l}'\n",
+            r = running.display(), l = log.display()
+        ));
+        let open = dir.path().join("open");
+        stub(&open, &format!("printf 'open %s\\n' \"$*\" >> '{l}'\ntouch '{r}'\n", l = log.display(), r = running.display()));
+        let (program, mut args) = terminal_invocation(Terminal::Cmux, &prepared(), Path::new("/work/x"), "标题", &cmux);
+        args[6] = open.to_string_lossy().into_owned();
+        run_invocation(&program, &args).unwrap();
+        let first = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(first.lines().collect::<Vec<_>>(), ["open -g -b com.cmuxterm.app", "cmux new-workspace", "open -b com.cmuxterm.app"]);
+        std::fs::remove_file(&log).unwrap();
+        run_invocation(&program, &args).unwrap();
+        let second = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(second.lines().collect::<Vec<_>>(), ["cmux new-workspace", "open -b com.cmuxterm.app"]);
+    }
+
+    /// 打开 cmux 应用失败时立即报错，不再等满超时。
+    #[test]
+    fn cmux_open_failure_fails_fast() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmux = dir.path().join("cmux");
+        stub(&cmux, "echo 'Socket not found' >&2\nexit 1\n");
+        let open = dir.path().join("open");
+        stub(&open, "exit 1\n");
+        let (program, mut args) = terminal_invocation(Terminal::Cmux, &prepared(), Path::new("/work/x"), "标题", &cmux);
+        args[6] = open.to_string_lossy().into_owned();
+        let start = std::time::Instant::now();
+        let err = run_invocation(&program, &args).unwrap_err().to_string();
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        assert!(err.contains("cmux"), "{err}");
+    }
+
+    /// 本服务不是在 cmux 里启动的，cmux 默认不让它连接，首次运行不选 cmux。
+    #[test]
+    fn pick_default_skips_cmux_outside_cmux() {
+        let apps = tempfile::tempdir().unwrap();
+        fake_app(apps.path(), "cmux.app", true);
+        fake_app(apps.path(), "iTerm.app", false);
+        let app_dirs = [apps.path().to_path_buf()];
+        let empty = std::ffi::OsStr::new("");
+        assert_eq!(pick_default_terminal(empty, &app_dirs, false), Terminal::Iterm2);
+        assert_eq!(pick_default_terminal(empty, &app_dirs, true), Terminal::Cmux);
     }
 
     #[test]

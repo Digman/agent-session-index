@@ -19,7 +19,19 @@ pub const STATUS_MISSING: &str = "missing";
 pub const STATUS_TRASHED: &str = "trashed";
 
 /// 按编号执行的迁移；只增不改，已发布的迁移不再修改。
-const MIGRATIONS: &[&str] = &[MIGRATION_1];
+const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2, MIGRATION_3];
+
+/// 记录每个会话按哪一版解析规则写入(见 `PARSE_VERSION`)；已有会话为 0，同步时会被重新解析。
+/// 不改指纹：回收区移入前要用指纹确认原始会话没有变化。
+const MIGRATION_2: &str = "ALTER TABLE sessions ADD COLUMN parse_version INTEGER NOT NULL DEFAULT 0;";
+
+/// 用户在本工具中给会话起的别名；只存在本工具索引里，同步写入会话时不覆盖。
+const MIGRATION_3: &str = "ALTER TABLE sessions ADD COLUMN alias TEXT;";
+
+/// 适配器解析规则的版本。识别规则改变时加一：同步会重新解析版本更低、原始会话仍能扫描到的会话
+/// (包括之后从回收区还原的会话)；原始会话已不存在的会话无法重新解析，保持原样。
+/// 1：以用户身份写入的机器内容(压缩摘要、命令输出、skill 展开等)改记为系统消息。
+pub const PARSE_VERSION: i64 = 1;
 
 const MIGRATION_1: &str = r#"
 CREATE TABLE sessions (
@@ -143,6 +155,8 @@ pub struct IndexedSession {
     pub status: String,
     pub fingerprint: String,
     pub location: PathBuf,
+    /// 本工具中的别名；`meta` 仍是 agent 的原始信息。
+    pub alias: Option<String>,
 }
 
 impl IndexedSession {
@@ -219,8 +233,8 @@ impl Index {
             let id: i64 = tx.query_row(
                 "INSERT INTO sessions (agent, native_id, title, first_prompt, cwd, git_branch, model,
                     created_at, updated_at, message_count, user_message_count, is_subagent,
-                    parent_native_id, archived, content_level, source_path, fingerprint, status, indexed_at, location)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,'active',?18,?19)
+                    parent_native_id, archived, content_level, source_path, fingerprint, status, indexed_at, location, parse_version)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,'active',?18,?19,?20)
                  ON CONFLICT(agent, native_id) DO UPDATE SET
                     title = excluded.title, first_prompt = excluded.first_prompt, cwd = excluded.cwd,
                     git_branch = excluded.git_branch, model = excluded.model,
@@ -230,7 +244,8 @@ impl Index {
                     archived = excluded.archived, content_level = excluded.content_level,
                     source_path = excluded.source_path, fingerprint = excluded.fingerprint,
                     status = CASE WHEN sessions.status = 'trashed' THEN 'trashed' ELSE 'active' END,
-                    indexed_at = excluded.indexed_at, location = excluded.location
+                    indexed_at = excluded.indexed_at, location = excluded.location,
+                    parse_version = excluded.parse_version
                  RETURNING id",
                 params![
                     m.agent.as_str(),
@@ -252,6 +267,7 @@ impl Index {
                     rec.fingerprint,
                     now,
                     rec.location.to_string_lossy(),
+                    PARSE_VERSION,
                 ],
                 |r| r.get(0),
             )?;
@@ -269,10 +285,10 @@ impl Index {
         Ok(())
     }
 
-    /// 某个 agent 已索引会话的 `native_id -> (指纹, 状态)`。
-    pub fn fingerprints(&self, agent: Agent) -> Result<HashMap<String, (String, String)>> {
-        let mut stmt = self.conn.prepare("SELECT native_id, fingerprint, status FROM sessions WHERE agent = ?1")?;
-        let rows = stmt.query_map([agent.as_str()], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+    /// 某个 agent 已索引会话的 `native_id -> (指纹, 状态, 解析版本)`。
+    pub fn fingerprints(&self, agent: Agent) -> Result<HashMap<String, (String, String, i64)>> {
+        let mut stmt = self.conn.prepare("SELECT native_id, fingerprint, status, parse_version FROM sessions WHERE agent = ?1")?;
+        let rows = stmt.query_map([agent.as_str()], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -302,6 +318,15 @@ impl Index {
             params![agent.as_str(), native_id, status],
         )?;
         Ok(())
+    }
+
+    /// 设置或删除(`None`)会话别名，返回是否找到该会话。只改本工具索引，不碰 agent 数据。
+    pub fn set_alias(&mut self, agent: Agent, native_id: &str, alias: Option<&str>) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE sessions SET alias = ?3 WHERE agent = ?1 AND native_id = ?2",
+            params![agent.as_str(), native_id, alias],
+        )?;
+        Ok(n > 0)
     }
 
     /// 删除会话及其正文。
@@ -489,7 +514,7 @@ impl Index {
 /// `sessions` 表中构造 `IndexedSession` 所需的列，顺序与 `indexed_session_from_row` 对应。
 pub(crate) const SESSION_COLUMNS: &str = "agent, native_id, title, first_prompt, cwd, git_branch, model, created_at, \
     updated_at, message_count, user_message_count, is_subagent, parent_native_id, archived, content_level, \
-    source_path, status, fingerprint, location";
+    source_path, status, fingerprint, location, alias";
 
 fn parse_agent(row: &Row<'_>, idx: usize) -> rusqlite::Result<Agent> {
     let s: String = row.get(idx)?;
@@ -522,6 +547,7 @@ pub(crate) fn indexed_session_from_row(r: &Row<'_>) -> rusqlite::Result<IndexedS
         status: r.get(16)?,
         fingerprint: r.get(17)?,
         location: PathBuf::from(r.get::<_, String>(18)?),
+        alias: r.get(19)?,
     })
 }
 
@@ -566,7 +592,7 @@ pub(crate) mod tests {
     #[test]
     fn open_creates_schema_and_version() {
         let (_dir, index) = temp_index();
-        assert_eq!(index.schema_version().unwrap(), 1);
+        assert_eq!(index.schema_version().unwrap(), 3);
         assert!(index.imported_agents().unwrap().is_empty());
         assert_eq!(index.agent_states().unwrap().len(), 5);
     }
@@ -579,8 +605,58 @@ pub(crate) mod tests {
         index.upsert_sessions(&[record(Agent::Claude, "a", "标题", &["你好世界"])]).unwrap();
         drop(index);
         let index = Index::open(&path).unwrap();
-        assert_eq!(index.schema_version().unwrap(), 1);
+        assert_eq!(index.schema_version().unwrap(), 3);
         assert!(index.get_session(Agent::Claude, "a").unwrap().is_some());
+        // 迁移 2 只在升级时清空一次指纹，之后重新打开不再清空。
+        assert_eq!(index.fingerprints(Agent::Claude).unwrap()["a"].0, "fp-a");
+    }
+
+    #[test]
+    fn migration_2_adds_parse_version_keeping_fingerprints() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let mut index = Index::open(&path).unwrap();
+        let recs = [record(Agent::Claude, "a", "t", &["x"]), record(Agent::Claude, "m", "t", &["x"]), record(Agent::Claude, "t", "t", &["x"])];
+        index.upsert_sessions(&recs).unwrap();
+        index.set_status(Agent::Claude, "m", STATUS_MISSING).unwrap();
+        index.set_status(Agent::Claude, "t", STATUS_TRASHED).unwrap();
+        // 退回迁移 2 之前的库：去掉迁移 2、3 加的列，版本记为 1。
+        index
+            .conn
+            .execute_batch(
+                "ALTER TABLE sessions DROP COLUMN alias; ALTER TABLE sessions DROP COLUMN parse_version;
+                 UPDATE meta SET value = '1' WHERE key = 'schema_version';",
+            )
+            .unwrap();
+        drop(index);
+        let mut index = Index::open(&path).unwrap();
+        assert_eq!(index.schema_version().unwrap(), 3);
+        // 指纹保持不变(回收区确认要用)，旧会话的解析版本为 0，同步时据此重新解析。
+        let known = index.fingerprints(Agent::Claude).unwrap();
+        assert_eq!(known["a"], ("fp-a".to_string(), STATUS_ACTIVE.to_string(), 0));
+        assert_eq!(known["m"], ("fp-m".to_string(), STATUS_MISSING.to_string(), 0));
+        assert_eq!(known["t"], ("fp-t".to_string(), STATUS_TRASHED.to_string(), 0));
+        index.upsert_sessions(&[record(Agent::Claude, "a", "t", &["x"])]).unwrap();
+        assert_eq!(index.fingerprints(Agent::Claude).unwrap()["a"].2, PARSE_VERSION);
+    }
+
+    #[test]
+    fn alias_survives_upsert() {
+        let (_dir, mut index) = temp_index();
+        index.upsert_sessions(&[record(Agent::Claude, "a", "周报", &["正文"])]).unwrap();
+        assert!(index.set_alias(Agent::Claude, "a", Some("回复老板：周报")).unwrap());
+        assert_eq!(index.get_session(Agent::Claude, "a").unwrap().unwrap().alias.as_deref(), Some("回复老板：周报"));
+        // 同步重新写入会话时不覆盖别名。
+        index.upsert_sessions(&[record(Agent::Claude, "a", "新标题", &["新正文"])]).unwrap();
+        assert_eq!(index.get_session(Agent::Claude, "a").unwrap().unwrap().alias.as_deref(), Some("回复老板：周报"));
+        assert!(index.set_alias(Agent::Claude, "a", None).unwrap());
+        assert_eq!(index.get_session(Agent::Claude, "a").unwrap().unwrap().alias, None);
+    }
+
+    #[test]
+    fn set_alias_unknown_session_returns_false() {
+        let (_dir, mut index) = temp_index();
+        assert!(!index.set_alias(Agent::Claude, "nope", Some("x")).unwrap());
     }
 
     #[test]
@@ -624,7 +700,7 @@ pub(crate) mod tests {
         let fps = index.fingerprints(Agent::Codex).unwrap();
         assert_eq!(fps["gone"].1, STATUS_MISSING);
         assert_eq!(fps["trashed"].1, STATUS_TRASHED);
-        assert_eq!(fps["keep"], ("fp-keep".to_string(), STATUS_ACTIVE.to_string()));
+        assert_eq!(fps["keep"], ("fp-keep".to_string(), STATUS_ACTIVE.to_string(), PARSE_VERSION));
         assert_eq!(index.get_session(Agent::Claude, "other").unwrap().unwrap().status, STATUS_ACTIVE);
     }
 

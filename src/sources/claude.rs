@@ -12,6 +12,9 @@ use crate::trash::TrashPlan;
 
 /// 标题缺失时用首条提问生成标题的长度。
 const TITLE_FROM_PROMPT_CHARS: usize = 80;
+/// 以用户身份写入、实为 Claude Code 生成的内容(命令输出、通知等)的开头；这些消息记为系统消息。
+const INJECTED_PREFIXES: [&str; 6] =
+    ["<local-command-stdout>", "<local-command-caveat>", "<task-notification>", "Caveat:", "<bash-stdout>", "<bash-stderr>"];
 
 /// Claude Code 数据源。
 pub struct ClaudeSource {
@@ -115,9 +118,15 @@ impl Source for ClaudeSource {
                         return;
                     }
                     last_assistant_id = None;
-                    let human = v["origin"]["kind"].as_str().is_none_or(|k| k == "human");
-                    let role = if human { Role::User } else { Role::System };
-                    let message = Message { role, ts, blocks };
+                    // 上下文压缩摘要以用户身份写入，但不是用户输入。
+                    let human = v["origin"]["kind"].as_str().is_none_or(|k| k == "human")
+                        && v["isCompactSummary"].as_bool() != Some(true);
+                    let mut message = Message { role: Role::System, ts, blocks };
+                    let injected = INJECTED_PREFIXES.iter().any(|p| message.text().trim_start().starts_with(p));
+                    if human && !injected {
+                        message.role = Role::User;
+                    }
+                    let role = message.role;
                     if role == Role::User && message.blocks.iter().any(|b| matches!(b, Block::Text { .. })) {
                         meta.user_message_count += 1;
                         if meta.first_prompt.is_empty()
@@ -195,12 +204,11 @@ fn content_blocks(content: &Value) -> Vec<Block> {
     }
 }
 
-/// 从用户正文提取可作为首条提问的文本；斜杠命令还原为“/命令 参数”，
-/// 本地命令输出、任务通知与说明性提示返回 None。
+/// 从用户正文提取可作为首条提问的文本；斜杠命令还原为“/命令 参数”，空白正文返回 None。
+/// 命令输出、任务通知等已按 `INJECTED_PREFIXES` 记为系统消息，不会传到这里。
 fn prompt_from_user_text(text: &str) -> Option<String> {
     let t = text.trim();
-    const SKIP: [&str; 4] = ["<local-command-stdout>", "<local-command-caveat>", "<task-notification>", "Caveat:"];
-    if t.is_empty() || SKIP.iter().any(|p| t.starts_with(p)) {
+    if t.is_empty() {
         return None;
     }
     if let Some(name) = between(t, "<command-name>", "</command-name>") {
@@ -325,12 +333,27 @@ mod tests {
             side,
             user(json!("<local-command-stdout>输出</local-command-stdout>"), "2026-11-27T01:00:02Z"),
             user(json!("<command-name>/init</command-name>\n<command-args>整理项目</command-args>"), "2026-11-27T01:00:03Z"),
+            user(json!("<bash-input>ls</bash-input>"), "2026-11-27T01:00:04Z"),
+            user(json!("<bash-stdout>ok</bash-stdout><bash-stderr></bash-stderr>"), "2026-11-27T01:00:05Z"),
         ]);
         let s = load_one(&src);
         assert_eq!(s.meta.first_prompt, "/init 整理项目");
+        // 只有斜杠命令和 `!` 命令是用户输入；命令输出与通知都是机器内容。
         assert_eq!(s.meta.user_message_count, 2);
+        let roles: Vec<Role> = s.messages.iter().map(|m| m.role).collect();
+        assert_eq!(roles, vec![Role::System, Role::System, Role::User, Role::User, Role::System]);
+    }
+
+    #[test]
+    fn compact_summary_is_system_not_first_prompt() {
+        let mut summary = user(json!("This session is being continued from a previous conversation…"), "2026-11-27T01:00:00Z");
+        summary["isCompactSummary"] = json!(true);
+        let (_d, src, _) = fixture(&[summary, user(json!("真正的问题"), "2026-11-27T01:00:01Z")]);
+        let s = load_one(&src);
         assert_eq!(s.messages[0].role, Role::System);
-        assert_eq!(s.messages.len(), 3);
+        assert_eq!(s.meta.first_prompt, "真正的问题");
+        assert_eq!(s.meta.user_message_count, 1);
+        assert_eq!(s.meta.title, "真正的问题");
     }
 
     #[test]

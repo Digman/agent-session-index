@@ -16,11 +16,11 @@ use crate::config::{Config, Language, MAX_SYNC_INTERVAL_MINUTES, Terminal, Theme
 use crate::error::{Conflict, conflict};
 use crate::i18n::tr;
 use crate::t;
-use crate::index::search::{CleanupFilter, SearchQuery};
+use crate::index::search::{CleanupFilter, SearchQuery, SearchSort};
 use crate::index::{IndexedSession, Index, STATUS_ACTIVE, STATUS_MISSING, STATUS_TRASHED};
 use crate::launch::gemini::{GeminiEnv, gemini_launch_plan, retention_disabled};
-use crate::launch::terminal::{run_invocation, terminal_invocation};
-use crate::launch::{LaunchPlan, PreparedLaunch, prepare, resolve_bin, resolve_launch};
+use crate::launch::terminal::{app_dirs, find_cmux, run_invocation, terminal_invocation, terminal_problem};
+use crate::launch::{LaunchPlan, PreparedLaunch, prepare, resolve_launch};
 use crate::model::{Agent, Block, Message};
 use crate::render::{Completeness, TOOL_LIMIT_BYTES, handoff_prompt, render_json, render_markdown, write_handoff};
 use crate::sources::{Source, source_for};
@@ -148,21 +148,28 @@ pub async fn import(State(state): State<AppState>, UrlPath(agent): UrlPath<Strin
     .await
 }
 
-/// `POST /api/sync` 的请求体；`agent` 为空表示同步全部已导入的 agent。
+/// `POST /api/sync` 的请求体；`agent` 为空表示同步全部已导入的 agent；`wait` 为 true 时等这次同步完成再返回。
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct SyncBody {
     agent: Option<String>,
+    wait: bool,
 }
 
-/// `POST /api/sync`：排队立即同步并返回当前进度；agent 未知时返回 404。
+/// `POST /api/sync`：立即同步并返回同步进度；agent 未知时返回 404。
+/// 默认排队后马上返回；`wait` 为 true 时在后台队列中执行完这次同步再返回，供 Raycast 等客户端刷新后立即重新搜索。
 pub async fn sync(State(state): State<AppState>, body: Option<Json<SyncBody>>) -> ApiResult<Value> {
-    let agent = match body.and_then(|b| b.0.agent) {
+    let Json(body) = body.unwrap_or_default();
+    let agent = match body.agent {
         Some(a) => Some(parse_agent(&a)?),
         None => None,
     };
-    state.worker().enqueue_sync(agent);
-    Ok(Json(json!(state.worker().status())))
+    let worker = state.worker();
+    if body.wait {
+        return blocking(move || Ok(Json(json!(worker.sync_and_wait(agent)?)))).await;
+    }
+    worker.enqueue_sync(agent);
+    Ok(Json(json!(worker.status())))
 }
 
 /// `GET /api/sync/status`：同步进度快照。
@@ -184,6 +191,8 @@ pub struct SearchParams {
     subagents: bool,
     /// 逗号分隔的状态列表，默认 active、missing。
     status: String,
+    /// 有关键词时的排序：`relevance`(默认)或 `updated`。
+    sort: Option<String>,
     offset: u32,
     limit: Option<u32>,
 }
@@ -192,9 +201,15 @@ fn split_list(s: &str) -> impl Iterator<Item = &str> {
     s.split(',').map(str::trim).filter(|x| !x.is_empty())
 }
 
-/// `GET /api/sessions`：按关键词与过滤条件分页搜索；agents 含未知值时返回 400。
+/// `GET /api/sessions`：按关键词与过滤条件分页搜索；agents 或 sort 含未知值时返回 400。
 pub async fn search(State(state): State<AppState>, Query(p): Query<SearchParams>) -> ApiResult<Value> {
-    let mut query = SearchQuery { q: p.q, cwd: p.cwd, days: p.days, include_subagents: p.subagents, offset: p.offset, ..SearchQuery::default() };
+    let sort = match p.sort.as_deref() {
+        None | Some("relevance") => SearchSort::Relevance,
+        Some("updated") => SearchSort::Updated,
+        Some(_) => return Err(ApiError::bad_request(crate::t!("排序方式只能是 relevance 或 updated", "Sort must be relevance or updated"))),
+    };
+    let mut query =
+        SearchQuery { q: p.q, cwd: p.cwd, days: p.days, include_subagents: p.subagents, sort, offset: p.offset, ..SearchQuery::default() };
     for a in split_list(&p.agents) {
         query.agents.push(parse_agent(a).map_err(|e| ApiError::bad_request(e.message))?);
     }
@@ -248,6 +263,7 @@ pub async fn detail(State(state): State<AppState>, UrlPath((agent, id)): UrlPath
         let completeness = Completeness::of(&session.meta, &session.status);
         Ok(Json(json!({
             "session": session.meta,
+            "alias": session.alias,
             "status": session.status,
             "fingerprint": session.fingerprint,
             "completeness": completeness,
@@ -257,6 +273,41 @@ pub async fn detail(State(state): State<AppState>, UrlPath((agent, id)): UrlPath
             "load_error": load_error,
             "messages": trim_blocks(messages),
         })))
+    })
+    .await
+}
+
+/// 别名最多的字符数，与 agent 自动截取标题的长度一致。
+const MAX_ALIAS_CHARS: usize = 80;
+
+/// `PUT /api/sessions/{agent}/{id}/alias` 的请求体。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AliasBody {
+    alias: String,
+}
+
+/// `PUT /api/sessions/{agent}/{id}/alias`：设置会话别名，去掉首尾空白后为空表示删除；只写本工具索引，不碰 agent 数据。
+/// 请求体含其他字段或别名超过 `MAX_ALIAS_CHARS` 个字符时返回 400，会话不存在时返回 404。
+pub async fn set_alias(
+    State(state): State<AppState>,
+    UrlPath((agent, id)): UrlPath<(String, String)>,
+    body: Result<Json<AliasBody>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult<Value> {
+    let agent = parse_agent(&agent)?;
+    let Json(body) = body.map_err(|_| ApiError::bad_request(tr("请求体只能包含 alias", "The request body can only contain alias")))?;
+    let alias = body.alias.trim().to_string();
+    if alias.chars().count() > MAX_ALIAS_CHARS {
+        return Err(ApiError::bad_request(t!("别名最多 {} 个字", "An alias can be at most {} characters", MAX_ALIAS_CHARS)));
+    }
+    let alias = (!alias.is_empty()).then_some(alias);
+    let worker = state.worker();
+    blocking(move || {
+        let value = alias.clone();
+        if !worker.run(move |ctx| ctx.index.set_alias(agent, &id, value.as_deref()))?? {
+            return Err(ApiError::not_found(tr("会话不存在", "Session not found")));
+        }
+        Ok(Json(json!({ "alias": alias })))
     })
     .await
 }
@@ -299,7 +350,7 @@ fn build_launch(state: &AppState, agent: Agent, cwd: &Path, args: Vec<String>, t
 fn open_terminal(state: &AppState, prepared: &PreparedLaunch, cwd: &Path, title: &str) -> Option<String> {
     let terminal = state.0.config.read().map(|c| c.terminal).unwrap_or_default();
     let cmux = if terminal == Terminal::Cmux {
-        match resolve_bin("cmux", &std::env::var_os("PATH").unwrap_or_default(), "cmux") {
+        match find_cmux(&std::env::var_os("PATH").unwrap_or_default(), &app_dirs()) {
             Ok(p) => p,
             Err(e) => return Some(e.to_string()),
         }
@@ -606,8 +657,15 @@ fn settings_json(config: &Config) -> Value {
             })
         })
         .collect();
+    let dirs = app_dirs();
+    // 各终端能否使用；error 为 null 表示可用，否则是不能用的原因。
+    let terminals: Vec<Value> = [Terminal::Terminal, Terminal::Iterm2, Terminal::Ghostty, Terminal::Cmux]
+        .into_iter()
+        .map(|t| json!({ "id": t, "error": terminal_problem(t, &path_env, &dirs) }))
+        .collect();
     json!({
         "terminal": config.terminal,
+        "terminals": terminals,
         "port": config.port,
         "sync_on_start": config.sync_on_start,
         "sync_interval_minutes": config.sync_interval_minutes,
@@ -640,7 +698,7 @@ pub struct SettingsUpdate {
 
 /// 修改默认终端、启动命令与同步设置，立即生效并写入配置文件，返回新的设置页数据。
 /// 端口、数据目录、CLI 路径只能在配置文件中修改，请求含其他字段时返回 400；
-/// 同步间隔超出范围、非空启动命令格式错误或找不到程序时返回 400，且不保存任何改动；清空启动命令不做校验。
+/// 终端不可用、同步间隔超出范围、非空启动命令格式错误或找不到程序时返回 400，且不保存任何改动；清空启动命令不做校验。
 pub async fn update_settings(State(state): State<AppState>, body: Result<Json<SettingsUpdate>, axum::extract::rejection::JsonRejection>) -> ApiResult<Value> {
     let Json(update) = body.map_err(|_| ApiError::bad_request(tr(
             "只能修改默认终端、启动命令、同步设置、外观和语言",
@@ -654,6 +712,9 @@ pub async fn update_settings(State(state): State<AppState>, body: Result<Json<Se
         let mut config = state.0.config.write().map_err(|_| anyhow!(tr("配置锁中毒", "Config lock poisoned")))?;
         let mut next = config.clone();
         if let Some(terminal) = update.terminal {
+            if let Some(problem) = terminal_problem(terminal, &path_env, &app_dirs()) {
+                return Err(ApiError::bad_request(problem));
+            }
             next.terminal = terminal;
         }
         if let Some(on) = update.sync_on_start {

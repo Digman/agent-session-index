@@ -1,4 +1,5 @@
 //! 搜索(方案第 9 节)：三字及以上的词走 FTS5 trigram，短词回退 LIKE，各词取交集。
+//! 有关键词时默认按相关度排序：每个词按命中位置得分，加上按最后更新时间衰减的时间分。
 
 use anyhow::Result;
 use rusqlite::types::Value;
@@ -17,6 +18,89 @@ pub const MAX_LIMIT: u32 = 200;
 const SNIPPET_RADIUS: usize = 60;
 /// 回退到首条提问时保留的字符数。
 const FALLBACK_CHARS: usize = 120;
+/// 时间分的满分：刚更新的会话得满分。
+const TIME_SCORE_MAX: f64 = 30.0;
+/// 时间分减半所需的天数。
+const TIME_HALF_LIFE_DAYS: f64 = 14.0;
+const DAY_MS: f64 = 86_400_000.0;
+
+/// 有关键词时的排序方式；没有关键词时总是按最后更新时间倒序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchSort {
+    /// 命中分加时间分，从高到低。
+    #[default]
+    Relevance,
+    /// 最后更新时间倒序。
+    Updated,
+}
+
+/// 一个词在会话中最好的命中位置；按档位从低到高声明，派生的顺序即档位高低。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchField {
+    /// 系统消息(机器注入的内容)，或判定命中却归不到其他位置。
+    Other,
+    /// AI 回复。
+    Assistant,
+    /// 用户输入(首条提问之外)。
+    User,
+    /// 首条提问；标题由首条提问截取时，标题命中也算这里。
+    FirstPrompt,
+    /// 标题。
+    Title,
+}
+
+impl MatchField {
+    /// SQL 档位编号(`tier_sql` 的结果，0–4)对应的命中位置。
+    fn from_tier(tier: i64) -> Self {
+        match tier {
+            4 => MatchField::Title,
+            3 => MatchField::FirstPrompt,
+            2 => MatchField::User,
+            1 => MatchField::Assistant,
+            _ => MatchField::Other,
+        }
+    }
+
+    /// 该位置的命中分。
+    fn score(self) -> f64 {
+        match self {
+            MatchField::Title => 100.0,
+            MatchField::FirstPrompt => 60.0,
+            MatchField::User => 40.0,
+            MatchField::Assistant => 10.0,
+            MatchField::Other => 1.0,
+        }
+    }
+}
+
+/// 时间分：`TIME_SCORE_MAX` × 0.5^(距最后更新的天数 / `TIME_HALF_LIFE_DAYS`)；没有更新时间为 0，未来时间按刚更新算。
+fn time_score(updated_at: Option<i64>, now: i64) -> f64 {
+    let Some(t) = updated_at else { return 0.0 };
+    let days = (now - t).max(0) as f64 / DAY_MS;
+    TIME_SCORE_MAX * 0.5f64.powf(days / TIME_HALF_LIFE_DAYS)
+}
+
+/// 一个词的命中档位(0–4，见 `MatchField::from_tier`)的 SQL 表达式与它按顺序使用的参数。
+/// 别名命中按标题计；标题去掉末尾“…”后是首条提问的开头时，视为由首条提问截取，标题命中按首条提问计。
+fn tier_sql(term: &str) -> (String, Vec<Value>) {
+    let pat = Value::Text(like_pattern(term));
+    let (msg_cond, msg_param) = if uses_fts(term) {
+        ("m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)", Value::Text(fts_literal(term)))
+    } else {
+        ("m.text LIKE ? ESCAPE '\\'", pat.clone())
+    };
+    let sql = format!(
+        "CASE \
+         WHEN s.alias LIKE ? ESCAPE '\\' OR (s.title LIKE ? ESCAPE '\\' AND NOT (s.title != '' AND \
+              substr(s.first_prompt, 1, length(rtrim(s.title, '…'))) = rtrim(s.title, '…'))) THEN 4 \
+         WHEN s.title LIKE ? ESCAPE '\\' OR s.first_prompt LIKE ? ESCAPE '\\' THEN 3 \
+         WHEN EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id AND m.role = 'user' AND {msg_cond}) THEN 2 \
+         WHEN EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id AND m.role = 'assistant' AND {msg_cond}) THEN 1 \
+         ELSE 0 END"
+    );
+    (sql, vec![pat.clone(), pat.clone(), pat.clone(), pat, msg_param.clone(), msg_param])
+}
 
 /// 搜索条件。
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +111,7 @@ pub struct SearchQuery {
     pub days: Option<u32>,
     pub include_subagents: bool,
     pub statuses: Vec<String>,
+    pub sort: SearchSort,
     pub offset: u32,
     pub limit: u32,
 }
@@ -40,6 +125,7 @@ impl Default for SearchQuery {
             days: None,
             include_subagents: false,
             statuses: vec![STATUS_ACTIVE.to_string(), STATUS_MISSING.to_string()],
+            sort: SearchSort::default(),
             offset: 0,
             limit: DEFAULT_LIMIT,
         }
@@ -59,6 +145,11 @@ pub struct SearchHit {
     pub meta: SessionMeta,
     pub status: String,
     pub snippet: Snippet,
+    /// 各词命中位置中最好的一个；没有关键词时为 None。
+    #[serde(rename = "match")]
+    pub matched: Option<MatchField>,
+    /// 本工具中的别名。
+    pub alias: Option<String>,
 }
 
 /// 一页搜索结果。
@@ -121,7 +212,8 @@ fn placeholders(n: usize) -> String {
 }
 
 impl Index {
-    /// 按条件搜索会话，按更新时间倒序分页返回。
+    /// 按条件搜索会话并分页返回：没有关键词时按最后更新时间倒序；有关键词时按 `query.sort` 排序，
+    /// 相关度 = 各词命中分之和 + 时间分。命中判断与总数不受排序方式影响。
     pub fn search(&self, query: &SearchQuery) -> Result<SearchPage> {
         let terms = parse_terms(&query.q);
         let mut conds: Vec<String> = Vec::new();
@@ -148,61 +240,109 @@ impl Index {
         }
         for term in &terms {
             if uses_fts(term) {
+                // 别名不在全文索引里，用 LIKE 匹配。
                 conds.push(
                     "(s.id IN (SELECT rowid FROM sessions_fts WHERE sessions_fts MATCH ?) \
                      OR s.id IN (SELECT m.session_id FROM messages m WHERE m.id IN \
-                        (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)))"
+                        (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)) \
+                     OR s.alias LIKE ? ESCAPE '\\')"
                         .to_string(),
                 );
                 let lit = fts_literal(term);
                 params.push(Value::Text(lit.clone()));
                 params.push(Value::Text(lit));
+                params.push(Value::Text(like_pattern(term)));
             } else {
                 conds.push(
-                    "(s.title LIKE ? ESCAPE '\\' OR s.first_prompt LIKE ? ESCAPE '\\' \
+                    "(s.title LIKE ? ESCAPE '\\' OR s.first_prompt LIKE ? ESCAPE '\\' OR s.alias LIKE ? ESCAPE '\\' \
                      OR EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id AND m.text LIKE ? ESCAPE '\\'))"
                         .to_string(),
                 );
                 let pat = like_pattern(term);
-                params.extend(std::iter::repeat_n(Value::Text(pat), 3));
+                params.extend(std::iter::repeat_n(Value::Text(pat), 4));
             }
         }
         let where_sql = if conds.is_empty() { "1 = 1".to_string() } else { conds.join(" AND ") };
         let conn = self.conn();
-
-        let total: i64 = conn.query_row(
-            &format!("SELECT count(*) FROM sessions s WHERE {where_sql}"),
-            rusqlite::params_from_iter(params.iter()),
-            |r| r.get(0),
-        )?;
-
         let limit = query.limit.clamp(1, MAX_LIMIT);
-        let mut page_params = params.clone();
-        page_params.push(Value::Integer(i64::from(limit)));
-        page_params.push(Value::Integer(i64::from(query.offset)));
-        let sql = format!(
-            "SELECT {SESSION_COLUMNS}, s.id FROM sessions s WHERE {where_sql}
-             ORDER BY s.updated_at IS NULL, s.updated_at DESC, s.id DESC LIMIT ? OFFSET ?"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(page_params.iter()), |r| {
-            Ok((indexed_session_from_row(r)?, r.get::<_, i64>(19)?))
-        })?;
-        let mut items = Vec::new();
-        for row in rows {
-            let (session, row_id) = row?;
-            let snippet = self.snippet_for(row_id, &terms, &session.meta.first_prompt)?;
-            items.push(SearchHit { meta: session.meta, status: session.status, snippet });
+        // 计数、排序候选、当页会话与摘要分几条语句读取，放在同一个读事务里，看到的是同一份索引快照；
+        // 否则同步或彻底删除在两次读取之间提交时，候选行可能已不存在。事务只读，结束时回滚即可。
+        let _snapshot = conn.unchecked_transaction()?;
+
+        if terms.is_empty() {
+            let total: i64 = conn.query_row(
+                &format!("SELECT count(*) FROM sessions s WHERE {where_sql}"),
+                rusqlite::params_from_iter(params.iter()),
+                |r| r.get(0),
+            )?;
+            let mut page_params = params.clone();
+            page_params.push(Value::Integer(i64::from(limit)));
+            page_params.push(Value::Integer(i64::from(query.offset)));
+            let sql = format!(
+                "SELECT {SESSION_COLUMNS}, s.id FROM sessions s WHERE {where_sql}
+                 ORDER BY s.updated_at IS NULL, s.updated_at DESC, s.id DESC LIMIT ? OFFSET ?"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(page_params.iter()), |r| {
+                Ok((indexed_session_from_row(r)?, r.get::<_, i64>(20)?))
+            })?;
+            let mut items = Vec::new();
+            for row in rows {
+                let (session, row_id) = row?;
+                let snippet = self.snippet_for(row_id, &terms, &session.meta.first_prompt)?;
+                items.push(SearchHit { meta: session.meta, status: session.status, snippet, matched: None, alias: session.alias });
+            }
+            return Ok(SearchPage { total: total as u64, items });
         }
-        Ok(SearchPage { total: total as u64, items })
+
+        // 有关键词：取出全部命中会话的各词档位，在 Rust 中加时间分、排序和分页
+        // (rusqlite 内置的 SQLite 没有开启数学函数，SQL 中算不了时间分)。
+        let mut select_params: Vec<Value> = Vec::new();
+        let mut tier_cols: Vec<String> = Vec::new();
+        for term in &terms {
+            let (sql, p) = tier_sql(term);
+            tier_cols.push(sql);
+            select_params.extend(p);
+        }
+        select_params.extend(params);
+        let sql = format!("SELECT s.id, s.updated_at, {} FROM sessions s WHERE {where_sql}", tier_cols.join(", "));
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(select_params.iter()), |r| {
+            let tiers = (0..terms.len()).map(|i| r.get::<_, i64>(2 + i).map(MatchField::from_tier)).collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, tiers))
+        })?;
+        let now = now_ms();
+        // (总分, 最后更新时间, 会话行 id, 最好的命中位置)
+        let mut ranked: Vec<(f64, Option<i64>, i64, MatchField)> = Vec::new();
+        for row in rows {
+            let (id, updated_at, tiers) = row?;
+            let hit: f64 = tiers.iter().map(|t| t.score()).sum();
+            let best = tiers.iter().copied().max().unwrap_or(MatchField::Other);
+            ranked.push((hit + time_score(updated_at, now), updated_at, id, best));
+        }
+        // 最后更新时间倒序时空值在后(Some 大于 None)，再按会话行 id 倒序，保证分页稳定。
+        let by_time = |a: &(f64, Option<i64>, i64, MatchField), b: &(f64, Option<i64>, i64, MatchField)| b.1.cmp(&a.1).then(b.2.cmp(&a.2));
+        match query.sort {
+            SearchSort::Relevance => ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| by_time(a, b))),
+            SearchSort::Updated => ranked.sort_by(by_time),
+        }
+
+        let mut items = Vec::new();
+        for &(_, _, id, best) in ranked.iter().skip(query.offset as usize).take(limit as usize) {
+            let session = conn.query_row(&format!("SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.id = ?"), [id], indexed_session_from_row)?;
+            let snippet = self.snippet_for(id, &terms, &session.meta.first_prompt)?;
+            items.push(SearchHit { meta: session.meta, status: session.status, snippet, matched: Some(best), alias: session.alias });
+        }
+        Ok(SearchPage { total: ranked.len() as u64, items })
     }
 
-    /// 取第一条命中的正文生成摘要；正文都不命中时回退到首条提问。
+    /// 取命中的正文生成摘要：先找用户输入，其次 AI 回复，再次系统消息，同类取最早一条；
+    /// 正文都不命中时回退到首条提问。
     fn snippet_for(&self, session_row_id: i64, terms: &[String], first_prompt: &str) -> Result<Snippet> {
         let needles: Vec<Vec<char>> = terms.iter().map(|t| t.chars().collect()).collect();
         if !terms.is_empty() {
             let cond = vec!["text LIKE ? ESCAPE '\\'"; terms.len()].join(" OR ");
-            let sql = format!("SELECT text FROM messages WHERE session_id = ? AND ({cond}) ORDER BY seq LIMIT 1");
+            let sql = format!("SELECT text FROM messages WHERE session_id = ? AND ({cond}) ORDER BY CASE role WHEN 'user' THEN 0 WHEN 'assistant' THEN 1 ELSE 2 END, seq LIMIT 1");
             let mut params = vec![Value::Integer(session_row_id)];
             params.extend(terms.iter().map(|t| Value::Text(like_pattern(t))));
             let text: Option<String> = self
@@ -326,6 +466,7 @@ mod tests {
     use super::*;
     use crate::index::tests::{record, temp_index};
     use crate::index::{SessionRecord, STATUS_TRASHED};
+    use crate::model::Role;
 
     fn q(text: &str) -> SearchQuery {
         SearchQuery { q: text.to_string(), ..SearchQuery::default() }
@@ -496,6 +637,160 @@ mod tests {
         let page = index.search(&q("   ")).unwrap();
         assert_eq!(ids(&page), vec!["c1", "x1", "g1"]);
         assert_eq!(page.items[0].snippet.text, "帮我设计一个会话管理工具");
+        assert_eq!(page.items[0].matched, None);
+    }
+
+    const DAY: i64 = 86_400_000;
+
+    /// 把会话的最后更新时间设为 `days` 天前。
+    fn aged(mut r: SessionRecord, days: i64) -> SessionRecord {
+        r.meta.updated_at = Some(now_ms() - days * DAY);
+        r
+    }
+
+    fn matched(page: &SearchPage) -> Vec<Option<MatchField>> {
+        page.items.iter().map(|h| h.matched).collect()
+    }
+
+    #[test]
+    fn relevance_title_beats_newer_reply() {
+        let (_d, mut index) = temp_index();
+        let a = aged(record(Agent::Claude, "a", "清理进程", &["开始", "好的"]), 30);
+        let b = aged(record(Agent::Claude, "b", "其他", &["开始", "已经清理完成"]), 0);
+        index.upsert_sessions(&[a, b]).unwrap();
+        let page = index.search(&q("清理")).unwrap();
+        assert_eq!(ids(&page), vec!["a", "b"]);
+        assert_eq!(matched(&page), vec![Some(MatchField::Title), Some(MatchField::Assistant)]);
+    }
+
+    #[test]
+    fn relevance_same_tier_newer_first() {
+        let (_d, mut index) = temp_index();
+        let old = aged(record(Agent::Claude, "old", "清理一", &["开始"]), 10);
+        let new = aged(record(Agent::Claude, "new", "清理二", &["开始"]), 1);
+        index.upsert_sessions(&[old, new]).unwrap();
+        assert_eq!(ids(&index.search(&q("清理")).unwrap()), vec!["new", "old"]);
+    }
+
+    #[test]
+    fn recent_user_input_beats_old_first_prompt() {
+        let (_d, mut index) = temp_index();
+        let c = aged(record(Agent::Claude, "c", "标题丙", &["请清理目录", "好的"]), 60);
+        let mut d = aged(record(Agent::Claude, "d", "标题丁", &["开始", "好的", "再清理一次"]), 0);
+        d.messages[2].role = Role::User;
+        index.upsert_sessions(&[c, d]).unwrap();
+        let page = index.search(&q("清理")).unwrap();
+        assert_eq!(ids(&page), vec!["d", "c"]);
+        assert_eq!(matched(&page), vec![Some(MatchField::User), Some(MatchField::FirstPrompt)]);
+    }
+
+    #[test]
+    fn title_from_prompt_counts_as_first_prompt() {
+        let (_d, mut index) = temp_index();
+        let e = aged(record(Agent::Codex, "e", "清理磁盘…", &["清理磁盘空间并整理目录结构"]), 0);
+        let f = aged(record(Agent::Codex, "f", "清理工具", &["帮我做个工具"]), 30);
+        index.upsert_sessions(&[e, f]).unwrap();
+        let page = index.search(&q("清理")).unwrap();
+        assert_eq!(ids(&page), vec!["f", "e"]);
+        assert_eq!(page.items[1].matched, Some(MatchField::FirstPrompt));
+    }
+
+    #[test]
+    fn mixed_like_and_fts_terms_add() {
+        let (_d, mut index) = temp_index();
+        let g = aged(record(Agent::Claude, "g", "清理并先调研", &["开始"]), 10);
+        let h = aged(record(Agent::Claude, "h", "清理", &["开始", "我会先调研"]), 0);
+        index.upsert_sessions(&[g, h]).unwrap();
+        assert_eq!(ids(&index.search(&q("清理 先调研")).unwrap()), vec!["g", "h"]);
+    }
+
+    #[test]
+    fn system_only_hit_is_other() {
+        let (_d, mut index) = temp_index();
+        let mut r = record(Agent::Claude, "s", "t", &["开始", "压缩摘要词在这里"]);
+        r.messages[1].role = Role::System;
+        index.upsert_sessions(&[r]).unwrap();
+        assert_eq!(matched(&index.search(&q("压缩摘要词")).unwrap()), vec![Some(MatchField::Other)]);
+    }
+
+    #[test]
+    fn sort_updated_keeps_time_order() {
+        let (_d, mut index) = temp_index();
+        let a = aged(record(Agent::Claude, "a", "清理进程", &["开始", "好的"]), 30);
+        let b = aged(record(Agent::Claude, "b", "其他", &["开始", "已经清理完成"]), 0);
+        index.upsert_sessions(&[a, b]).unwrap();
+        let page = index.search(&SearchQuery { sort: SearchSort::Updated, ..q("清理") }).unwrap();
+        assert_eq!(ids(&page), vec!["b", "a"]);
+        assert_eq!(matched(&page), vec![Some(MatchField::Assistant), Some(MatchField::Title)]);
+    }
+
+    #[test]
+    fn relevance_pages_cover_all_without_overlap() {
+        let (_d, mut index) = temp_index();
+        let recs: Vec<SessionRecord> = (0..7)
+            .map(|i| {
+                let title = if i % 2 == 0 { format!("清理{i}") } else { format!("t{i}") };
+                aged(record(Agent::Claude, &format!("s{i}"), &title, &["开始", "回复里有清理"]), i)
+            })
+            .collect();
+        index.upsert_sessions(&recs).unwrap();
+        let all = ids(&index.search(&q("清理")).unwrap());
+        assert_eq!(all.len(), 7);
+        let paged: Vec<String> = [0, 3, 6]
+            .iter()
+            .flat_map(|&offset| ids(&index.search(&SearchQuery { offset, limit: 3, ..q("清理") }).unwrap()))
+            .collect();
+        assert_eq!(paged, all);
+    }
+
+    #[test]
+    fn null_updated_at_sorts_last_within_score() {
+        let (_d, mut index) = temp_index();
+        let mut n = record(Agent::Claude, "n", "清理甲", &["开始"]);
+        n.meta.updated_at = None;
+        let y = aged(record(Agent::Claude, "y", "清理乙", &["开始"]), 400);
+        index.upsert_sessions(&[n, y]).unwrap();
+        assert_eq!(ids(&index.search(&q("清理")).unwrap()), vec!["y", "n"]);
+    }
+
+    #[test]
+    fn alias_only_match_found_for_like_and_fts() {
+        let (_d, mut index) = temp_index();
+        index.upsert_sessions(&[record(Agent::Claude, "s", "周报", &["开始", "好的"])]).unwrap();
+        index.set_alias(Agent::Claude, "s", Some("支付回调排查")).unwrap();
+        for query in ["回调", "支付回调"] {
+            let page = index.search(&q(query)).unwrap();
+            assert_eq!(ids(&page), vec!["s"], "{query}");
+            assert_eq!(matched(&page), vec![Some(MatchField::Title)], "{query}");
+            assert_eq!(page.items[0].alias.as_deref(), Some("支付回调排查"));
+        }
+    }
+
+    #[test]
+    fn alias_hit_ranks_as_title_even_when_title_from_prompt() {
+        let (_d, mut index) = temp_index();
+        index.upsert_sessions(&[record(Agent::Codex, "e", "清理磁盘…", &["清理磁盘空间并整理目录结构"])]).unwrap();
+        index.set_alias(Agent::Codex, "e", Some("清理磁盘")).unwrap();
+        assert_eq!(matched(&index.search(&q("清理")).unwrap()), vec![Some(MatchField::Title)]);
+    }
+
+    #[test]
+    fn whitespace_query_returns_alias() {
+        let (_d, mut index) = temp_index();
+        seed(&mut index);
+        index.set_alias(Agent::Codex, "x1", Some("起个名")).unwrap();
+        let page = index.search(&q("")).unwrap();
+        assert_eq!(page.items[1].alias.as_deref(), Some("起个名"));
+    }
+
+    #[test]
+    fn snippet_prefers_user_input() {
+        let (_d, mut index) = temp_index();
+        let mut r = record(Agent::Claude, "s", "t", &["开头", "AI 提到关键词", "我说关键词"]);
+        r.messages[2].role = Role::User;
+        index.upsert_sessions(&[r]).unwrap();
+        let hit = &index.search(&q("关键词")).unwrap().items[0];
+        assert!(hit.snippet.text.contains("我说关键词"), "{}", hit.snippet.text);
     }
 
     #[test]

@@ -110,6 +110,13 @@ impl WorkerHandle {
         }
     }
 
+    /// 在后台队列中立即同步一次并等它完成，返回完成后的进度；与其他同步、回收区操作一样串行执行。
+    pub fn sync_and_wait(&self, agent: Option<Agent>) -> Result<SyncStatus> {
+        let me = self.clone();
+        self.run(move |ctx| me.run_sync(ctx, agent))?;
+        Ok(self.status())
+    }
+
     /// 提交任务但不等待结果。
     pub fn spawn(&self, f: impl FnOnce(&mut WorkerCtx) + Send + 'static) {
         let _ = self.tx.send(Job::Run(Box::new(f)));

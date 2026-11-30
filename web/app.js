@@ -245,7 +245,8 @@ window.addEventListener('hashchange', route);
 
 // seq 为最近一次搜索请求的序号，晚到的旧响应据此丢弃。
 // loadingFirst 为新查询首屏尚未返回，此时不允许按旧列表分页。
-const search = { q: '', agents: new Set(), cwd: '', days: '', subagents: false, items: [], total: 0, selected: null, seq: 0, loadingFirst: false };
+// sort 为空表示按相关度(接口默认)，'updated' 表示按最后更新；只在有关键词时起作用。
+const search = { q: '', agents: new Set(), cwd: '', days: '', subagents: false, sort: '', items: [], total: 0, selected: null, seq: 0, loadingFirst: false };
 let detailSeq = 0;
 // 当前会话页的筛选控件与各 agent 会话数，清除筛选时据此同步界面。
 let filterUI = null;
@@ -264,6 +265,7 @@ function applyParams(params) {
   search.cwd = params.get('cwd') || '';
   search.days = ['7', '30', '90'].includes(params.get('days')) ? params.get('days') : '';
   search.subagents = params.get('sub') === '1';
+  search.sort = params.get('sort') === 'updated' ? 'updated' : '';
   search.selected = params.get('s') || null;
 }
 
@@ -275,6 +277,7 @@ function syncHash() {
   if (search.cwd) p.set('cwd', search.cwd);
   if (search.days) p.set('days', search.days);
   if (search.subagents) p.set('sub', '1');
+  if (search.sort) p.set('sort', search.sort);
   if (search.selected) p.set('s', search.selected);
   const qs = p.toString();
   history.replaceState(null, '', `#/sessions${qs ? `?${qs}` : ''}`);
@@ -339,6 +342,11 @@ async function sessionsPage(main, params) {
   const sub = h('input', { type: 'checkbox', checked: search.subagents });
   sub.addEventListener('change', () => { search.subagents = sub.checked; runSearch(true); });
   const clear = h('button', { class: 'link-btn', type: 'button', onclick: clearFilters }, t('清除筛选'));
+  // 排序只影响有关键词时的结果顺序，不算筛选；没有关键词时由 renderResults 隐藏。
+  const sort = h('select', { class: 'results-sort', id: 'results-sort', 'aria-label': t('排序方式') },
+    h('option', { value: '' }, t('按相关度')), h('option', { value: 'updated' }, t('按最后更新')));
+  sort.value = search.sort;
+  sort.addEventListener('change', () => { search.sort = sort.value; runSearch(true); });
   filterUI = { chips, counts, cwd, days, clear };
   syncFilterUI();
 
@@ -350,7 +358,7 @@ async function sessionsPage(main, params) {
         cwd, days, h('label', {}, sub, t('包含子代理会话')), clear)),
     h('div', { class: 'split', id: 'split' },
       h('section', { class: 'pane list-pane' },
-        h('div', { class: 'results-head', id: 'results-head' }),
+        h('div', { class: 'results-head' }, h('span', { id: 'results-count' }), sort),
         h('ul', { class: 'results', id: 'results', role: 'listbox', 'aria-label': t('搜索结果') }),
       ),
       h('section', { class: 'pane detail-pane', id: 'detail', 'aria-label': t('会话详情') },
@@ -374,7 +382,8 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-async function runSearch(reset) {
+/** 搜索并刷新结果列表；reset 为 true 时从第一页重新取。keepDetail 为 true 时，没有结果也不清掉右侧正在看的会话。 */
+async function runSearch(reset, keepDetail = false) {
   if (!reset && search.loadingFirst) return;
   const seq = ++search.seq;
   const offset = reset ? 0 : search.items.length;
@@ -392,6 +401,7 @@ async function runSearch(reset) {
   if (search.cwd) params.set('cwd', search.cwd);
   if (search.days) params.set('days', search.days);
   if (search.subagents) params.set('subagents', 'true');
+  if (search.sort) params.set('sort', search.sort);
   let page;
   try {
     page = await api(`/api/sessions?${params}`);
@@ -408,9 +418,14 @@ async function runSearch(reset) {
   search.items.push(...page.items);
   search.total = page.total;
   // 没有任何结果时右侧不再保留上一个会话，避免看起来像是它符合当前条件。
-  if (reset && !search.total && search.selected) clearDetail();
+  if (reset && !search.total && search.selected && !keepDetail) clearDetail();
   renderResults();
 }
+
+/** 搜索结果中最好的命中位置(接口的 match 字段)。 */
+const MATCH_LABELS = {
+  title: t('命中标题'), first_prompt: t('命中首条提问'), user: t('命中你的输入'), assistant: t('命中 AI 回复'), other: t('命中其他内容'),
+};
 
 function snippetNode(snippet) {
   const chars = Array.from(snippet.text);
@@ -426,8 +441,9 @@ function snippetNode(snippet) {
 
 function renderResults() {
   const list = document.getElementById('results');
-  const head = document.getElementById('results-head');
+  const head = document.getElementById('results-count');
   if (!list) return;
+  document.getElementById('results-sort').hidden = searchTerms().length === 0;
   // 有搜索词时摘要显示两行命中上下文，否则只显示一行开头，让一屏放下更多会话。
   list.classList.toggle('has-query', searchTerms().length > 0);
   if (search.loadingFirst) {
@@ -436,14 +452,16 @@ function renderResults() {
     return;
   }
   head.textContent = search.q.trim() ? t('找到 {n} 个会话', { n: search.total }) : t('共 {n} 个会话', { n: search.total });
-  // 日期刻度按本地日期分组。每条结果始终保留完整时间供朗读和悬停查看。
+  // 日期刻度按本地日期分组。按相关度排序时相邻结果的日期不连续，每行都显示日期。
+  // 每条结果始终保留完整时间供朗读和悬停查看。
+  const everyDay = searchTerms().length > 0 && search.sort !== 'updated';
   const currentYear = new Date().getFullYear();
   let previousDay;
   list.replaceChildren(...search.items.map((it, i) => {
     const m = it.meta;
     const updated = m.updated_at ? new Date(m.updated_at) : null;
     const day = updated?.toDateString();
-    const newDay = updated && day !== previousDay;
+    const newDay = updated && (everyDay || day !== previousDay);
     previousDay = day;
     const fullTime = fmtTime(m.updated_at);
     const dateLabel = newDay ? fmtDay(updated) : null;
@@ -461,10 +479,11 @@ function renderResults() {
         ),
       ),
       h('div', { class: 'result-copy' },
-        h('div', { class: 'title', text: m.title || t('未命名会话') }),
+        h('div', { class: 'title', text: it.alias || m.title || t('未命名会话') }),
         h('div', { class: 'meta' },
           h('span', { class: 'agent' }, agentIcon(m.agent), AGENTS[m.agent]),
           h('span', { text: t('{n} 条记录', { n: m.message_count }) }),
+          it.match ? h('span', { class: 'hit-in', text: MATCH_LABELS[it.match] }) : null,
           it.status === 'missing' ? h('span', { class: 'badge warn', text: t('原始会话已不存在') }) : null,
           m.archived ? h('span', { class: 'badge', text: t('已归档') }) : null,
           m.content_level === 'preview' ? h('span', { class: 'badge', text: t('仅预览') }) : null,
@@ -578,10 +597,13 @@ function renderDetail(pane, d, terms) {
     gemini: t('基于这个会话开一个新会话，原会话不变。Gemini 没有 fork 命令：导入会话文件生成新会话，只带你和模型的文字消息，不带工具调用和结果'),
   }[m.agent] ?? t('基于这个会话开一个新会话，原会话不变');
 
+  // 别名只存在本工具中，原始会话已不存在时也能改；按钮文字随有无别名在“起别名”“改别名”之间切换(见 showHead)。
+  const aliasBtn = h('button', { class: 'btn', title: t('别名只保存在本工具中，不改动 agent 的会话'), onclick: () => editAlias() });
   const actions = h('div', { class: 'actions' },
     h('button', { class: 'btn primary', disabled: !canLaunch, onclick: resume }, t('恢复会话')),
     h('button', { class: 'btn', disabled: !canLaunch, title: forkHint, onclick: () => launch(m, false, true) }, t('Fork 会话')),
     h('button', { class: 'btn', disabled: !canLaunch, title: ONE_SHOT_HINT, onclick: () => launch(m, true) }, t('复制命令')),
+    aliasBtn,
     h('span', { class: 'sep', 'aria-hidden': 'true' }),
     exportLink('md', t('导出 Markdown')),
     exportLink('json', t('导出 JSON')),
@@ -595,17 +617,68 @@ function renderDetail(pane, d, terms) {
   );
   const tr = transcript(d.messages, { textOnly: d.status === 'missing' || Boolean(d.load_error), terms, canLaunch, onResume: resume });
 
-  pane.replaceChildren(h('div', { class: 'detail' },
-    h('button', { class: 'btn back', onclick: () => document.getElementById('split')?.classList.remove('showing-detail') }, t('返回列表')),
-    h('header', { class: 'detail-head' },
-      h('h1', { class: 'detail-title', text: title, title: title.length > 60 ? clip(title, 300) : null }),
+  // 标题区：有别名时显示别名，原标题以次要文字列在下方。点操作区的“起别名”后在标题原位换成输入框，只改标题区，不重绘对话记录。
+  const headBox = h('header', { class: 'detail-head' });
+  const showHead = () => {
+    const name = d.alias || title;
+    // replaceChildren 会把 null 当成文字“null”插入，所以先滤掉没有的部分。
+    headBox.replaceChildren(...[
+      h('h1', { class: 'detail-title', text: name, title: name.length > 60 ? clip(name, 300) : null }),
+      d.alias ? h('p', { class: 'detail-original', text: t('原标题：{title}', { title: clip(title, 200) }) }) : null,
       h('div', { class: 'detail-meta' },
         h('span', { class: 'agent' }, agentIcon(m.agent), AGENTS[m.agent]),
         h('span', { text: t('最后更新 {time}', { time: fmtTime(m.updated_at) }) }),
         h('span', { text: t('{n} 条记录', { n: m.message_count }) }),
         m.cwd ? h('span', { class: 'path mono', text: m.cwd }) : null,
       ),
-    ),
+    ].filter(Boolean));
+    aliasBtn.textContent = d.alias ? t('改别名') : t('起别名');
+  };
+  const editAlias = () => {
+    const input = h('input', {
+      type: 'text', class: 'alias-input', value: d.alias || '', maxlength: 80,
+      placeholder: t('给这个会话起个好记的名字'), 'aria-label': t('会话别名'),
+    });
+    const save = async () => {
+      try {
+        const r = await api(`/api/sessions/${m.agent}/${encodeURIComponent(m.native_id)}/alias`, { method: 'PUT', body: { alias: input.value } });
+        toast(r.alias ? t('别名已保存') : t('别名已删除'));
+        // 保存期间已切到别的会话或页面时，只提示结果，不再改动当前页面。
+        if (!headBox.isConnected) return;
+        d.alias = r.alias;
+        // 别名参与匹配和排序：有关键词时重新搜索，但保留正在看的会话；没有关键词时列表按时间排序，只更新这一项的标题。
+        const listed = search.items.find((it) => key(it.meta) === key(m));
+        if (searchTerms().length) {
+          runSearch(true, true);
+        } else if (listed) {
+          listed.alias = r.alias;
+          renderResults();
+        }
+        showHead();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    };
+    input.addEventListener('keydown', (e) => {
+      // 输入法选字时的回车和 Esc 交给输入法，不当作保存或取消。
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter') { e.preventDefault(); save(); }
+      if (e.key === 'Escape') { e.preventDefault(); showHead(); }
+    });
+    headBox.replaceChildren(
+      h('div', { class: 'alias-edit' }, input,
+        h('button', { class: 'btn primary', type: 'button', onclick: save }, t('保存')),
+        h('button', { class: 'btn', type: 'button', onclick: showHead }, t('取消'))),
+      h('p', { class: 'hint', text: t('别名只保存在本工具中，不改动 agent 的会话。清空后保存即删除别名。') }),
+    );
+    input.focus();
+    input.select();
+  };
+  showHead();
+
+  pane.replaceChildren(h('div', { class: 'detail' },
+    h('button', { class: 'btn back', onclick: () => document.getElementById('split')?.classList.remove('showing-detail') }, t('返回列表')),
+    headBox,
     d.status === 'missing' ? h('p', { class: 'notice', text: t('原始会话已不存在，无法恢复。下方是已索引的对话正文。') }) : null,
     d.load_error ? h('p', { class: 'notice', text: t('{error}。下方是已索引的对话正文。', { error: d.load_error }) }) : null,
     actions,
@@ -1246,13 +1319,22 @@ async function trashPage(main) {
 
 async function settingsPage(main) {
   const s = await api('/api/settings');
+  // 没安装的终端置灰并注明；当前已选的终端即使不可用也照常显示，并在下方说明原因。
+  const problems = Object.fromEntries(s.terminals.map((x) => [x.id, x.error]));
   const select = h('select', { class: 'btn', 'aria-label': t('默认终端') },
-    ...Object.entries(TERMINALS).map(([id, name]) => h('option', { value: id, selected: s.terminal === id }, name)));
+    ...Object.entries(TERMINALS).map(([id, name]) => h('option', {
+      value: id, selected: s.terminal === id, disabled: Boolean(problems[id]) && s.terminal !== id,
+    }, problems[id] ? t('{name}(未安装)', { name }) : name)));
+  const terminalProblem = h('div', { class: 'error', hidden: !problems[s.terminal], text: problems[s.terminal] || '' });
+  let savedTerminal = s.terminal;
   select.addEventListener('change', async () => {
     try {
       await api('/api/settings', { method: 'PUT', body: { terminal: select.value } });
+      savedTerminal = select.value;
+      terminalProblem.hidden = true;
       toast(t('默认终端已改为 {name}', { name: TERMINALS[select.value] }));
     } catch (e) {
+      select.value = savedTerminal;
       toast(e.message, true);
     }
   });
@@ -1318,7 +1400,8 @@ async function settingsPage(main) {
   main.replaceChildren(h('div', { class: 'page' },
     h('h1', { text: t('设置') }),
     h('div', { class: 'form' },
-      h('div', { class: 'field' }, h('span', { text: t('默认终端') }), select, h('span', { class: 'hint', text: t('恢复会话与接续时在这个终端中打开，选择后立即生效') })),
+      h('div', { class: 'field' }, h('span', { text: t('默认终端') }), select, terminalProblem,
+        h('span', { class: 'hint', text: t('恢复会话与接续时在这个终端中打开，选择后立即生效。没安装的终端不能选。') })),
       h('div', { class: 'field' }, h('span', { text: t('启动时同步') }), h('label', { class: 'check' }, onStart, t('服务启动时同步一次已导入的 agent'))),
       h('div', { class: 'field' }, h('span', { text: t('定时同步') }), interval,
         h('span', { class: 'hint', text: t('只同步已导入的 agent，修改后立即生效。开启时页面切回前台也会同步一次。') })),
@@ -1406,12 +1489,13 @@ const API_GROUPS = [
   [t('搜索与会话'), [
     {
       method: 'GET', path: '/api/sessions',
-      desc: t('搜索会话，结果按最后更新时间倒序。返回 `{ total, items }`，items 中每条为 `{ meta, status, snippet }`：meta 为会话信息；status 为 `active`(原始会话存在)或 `missing`(原始会话已不存在，只能查看)；snippet 为命中摘要 `{ text, highlights }`，highlights 是按字符计的 `[起, 止)` 区间。'),
+      desc: t('搜索会话。有关键词时默认按相关度排序：命中位置为主(标题或别名 > 首条提问 > 你的输入 > AI 回复 > 其他内容)，最近更新的会话适当靠前；没有关键词时按最后更新时间倒序。返回 `{ total, items }`，items 中每条为 `{ meta, alias, status, snippet, match }`：meta 为会话信息；alias 为本工具中的别名，没有时为 `null`，显示时优先于 meta.title；status 为 `active`(原始会话存在)或 `missing`(原始会话已不存在，只能查看)；snippet 为命中摘要 `{ text, highlights }`，highlights 是按字符计的 `[起, 止)` 区间；match 为最好的命中位置：`title`、`first_prompt`、`user`、`assistant`、`other`，没有关键词时为 `null`。'),
       params: [
         ['q', t('关键词，匹配标题和对话内容；多个关键词用空格分隔，用双引号括起来的算一个词，最多 200 个字符。为空时返回全部会话')],
         ['agents', t('只看这些 agent，逗号分隔，例如 `claude,codex`')],
         ['cwd', t('工作目录包含这段文字')],
         ['days', t('只看最近 N 天更新过的会话')],
+        ['sort', t('排序：`relevance`(默认，按相关度)或 `updated`(按最后更新时间倒序)；没有关键词时总是按最后更新时间')],
         ['subagents', t('为 `true` 时包含子代理会话，默认不包含')],
         ['status', t('逗号分隔的状态：`active`、`missing`、`trashed`(在回收区中)，默认 `active,missing`')],
         [t('offset、limit'), t('分页；limit 默认 50，最大 200')],
@@ -1419,7 +1503,7 @@ const API_GROUPS = [
     },
     {
       method: 'GET', path: '/api/sessions/{agent}/{id}',
-      desc: t('会话详情：`session`(会话信息)、`status`、`fingerprint`(移入回收区时要用)、`completeness_label`(内容完整度)、`load_error`(读取原始会话失败的原因，此时使用索引中的正文)和 `messages`。messages 中每条为 `{ role, ts, blocks }`，role 为 `user`、`assistant` 或 `system`；blocks 中每块的 type 为 `text`、`thinking`、`tool_call` 或 `tool_result`，思考与工具内容超过 4096 字节时截断。'),
+      desc: t('会话详情：`session`(会话信息)、`alias`(别名，没有时为 `null`)、`status`、`fingerprint`(移入回收区时要用)、`completeness_label`(内容完整度)、`load_error`(读取原始会话失败的原因，此时使用索引中的正文)和 `messages`。messages 中每条为 `{ role, ts, blocks }`，role 为 `user`、`assistant` 或 `system`；blocks 中每块的 type 为 `text`、`thinking`、`tool_call` 或 `tool_result`，思考与工具内容超过 4096 字节时截断。'),
     },
     {
       method: 'POST', path: '/api/sessions/{agent}/{id}/launch', token: true,
@@ -1434,6 +1518,10 @@ const API_GROUPS = [
       desc: t('把会话接续到另一个 agent：写入交接文件，并在终端中启动目标 agent。请求体 `{ "target": "codex", "dry_run": false }`，返回值与恢复会话相同，另有 `handoff_file`(交接文件路径)。'),
     },
     {
+      method: 'PUT', path: '/api/sessions/{agent}/{id}/alias', token: true,
+      desc: t('给会话起别名。请求体 `{ "alias": "…" }`，去掉首尾空白后为空表示删除别名，最多 80 个字。别名只保存在本工具中，不改动 agent 的会话，搜索时按标题计。返回 `{ alias }`；会话不存在时返回 404。'),
+    },
+    {
       method: 'POST', path: '/api/sessions/{agent}/{id}/trash', token: true,
       desc: t('把会话移入回收区。请求体 `{ "fingerprint": "…" }`，取详情中的 fingerprint；会话在此之后有更新时返回 409。返回 `{ entry }`(回收区条目 ID)。OpenCode 会话不支持。'),
     },
@@ -1441,7 +1529,7 @@ const API_GROUPS = [
   [t('数据源与同步'), [
     { method: 'GET', path: '/api/sources', desc: t('五家 agent 的检测结果，以及是否已导入、会话数、上次同步时间和错误。') },
     { method: 'POST', path: '/api/sources/{agent}/import', token: true, desc: t('导入一个 agent 并开始同步。') },
-    { method: 'POST', path: '/api/sync', token: true, desc: t('立即同步。请求体 `{ "agent": "claude" }` 只同步这一个，省略时同步全部已导入的 agent。返回同步进度，结构同下。') },
+    { method: 'POST', path: '/api/sync', token: true, desc: t('立即同步。请求体 `{ "agent": "claude" }` 只同步这一个，省略时同步全部已导入的 agent；加上 `"wait": true` 时等这次同步完成再返回，适合刷新后马上重新搜索。返回同步进度，结构同下。') },
     { method: 'GET', path: '/api/sync/status', desc: t('同步进度 `{ running, current, done, total, last }`，last 为各 agent 最近一次同步的结果。') },
   ]],
   [t('清理与回收区'), [
@@ -1454,8 +1542,8 @@ const API_GROUPS = [
     { method: 'DELETE', path: '/api/trash', token: true, desc: t('彻底删除回收区中的全部条目，规则同上，需要处理的条目保留。返回 `{ purged, errors }`。') },
   ]],
   [t('设置'), [
-    { method: 'GET', path: '/api/settings', desc: t('默认终端、端口、同步设置、外观、语言，以及各 agent 的数据目录、命令行程序和启动命令。') },
-    { method: 'PUT', path: '/api/settings', token: true, desc: t('修改设置，字段都可省略：`terminal`(`terminal`、`iterm2`、`ghostty` 或 `cmux`)、`launch`(各 agent 的启动命令，例如 `{ "claude": "claude --model opus" }`)、`sync_on_start`、`sync_interval_minutes`(0 表示关闭，最大 1440)、`theme`(`system`、`light` 或 `dark`)、`language`(`system`、`zh` 或 `en`)。其他设置只能在配置文件中修改。') },
+    { method: 'GET', path: '/api/settings', desc: t('默认终端、各终端能否使用(`terminals`：每项 `{ id, error }`，error 为 `null` 表示可用，否则是不能用的原因)、端口、同步设置、外观、语言，以及各 agent 的数据目录、命令行程序和启动命令。') },
+    { method: 'PUT', path: '/api/settings', token: true, desc: t('修改设置，字段都可省略：`terminal`(`terminal`、`iterm2`、`ghostty` 或 `cmux`)、`launch`(各 agent 的启动命令，例如 `{ "claude": "claude --model opus" }`)、`sync_on_start`、`sync_interval_minutes`(0 表示关闭，最大 1440)、`theme`(`system`、`light` 或 `dark`)、`language`(`system`、`zh` 或 `en`)。选了不能用的终端时返回 400，不保存。其他设置只能在配置文件中修改。') },
   ]],
 ];
 
@@ -1486,8 +1574,8 @@ function alfredFilter(base) {
     "  if (data.isNil()) return JSON.stringify({ items: [{ title: '" + t('agent-session-index 服务没有运行') + "', subtitle: '" + t('请先启动 agent-session-index') + "', valid: false }] });",
     '  const page = JSON.parse($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding).js);',
     "  if (!page.items) return JSON.stringify({ items: [{ title: page.error || '" + t('搜索失败') + "', valid: false }] });",
-    '  const items = page.items.map(({ meta, status }) => ({',
-    "    title: meta.title || '" + t('未命名会话') + "',",
+    '  const items = page.items.map(({ meta, alias, status }) => ({',
+    "    title: alias || meta.title || '" + t('未命名会话') + "',",
     "    subtitle: status === 'active' ? AGENTS[meta.agent] + '  ' + (meta.cwd || '') : '" + t('原始会话已不存在，按住 ⌘ 在网页中查看') + "',",
     "    arg: meta.agent + '/' + encodeURIComponent(meta.native_id),",
     "    valid: status === 'active',",
@@ -1522,7 +1610,7 @@ function raycastClient(base) {
     '  if (!resp.ok) throw new Error(data.error);',
     '  return data as {',
     '    total: number;',
-    '    items: { meta: { agent: string; native_id: string; title: string; cwd: string | null; updated_at: number | null }; status: string }[];',
+    '    items: { meta: { agent: string; native_id: string; title: string; cwd: string | null; updated_at: number | null }; alias?: string | null; status: string }[];',
     '  };',
     '}',
     '',

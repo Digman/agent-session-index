@@ -13,14 +13,14 @@ A single program with the web UI built in. The service only listens on `127.0.0.
 ## Features
 
 - **Import**: reads the sessions each agent keeps on your Mac and builds its own index. Importing and syncing never change the agents' original data.
-- **Search**: search titles and conversations by keyword, including Chinese; separate keywords with spaces. Filter by agent, working directory and recent days.
-- **View**: the full conversation, or only user messages, assistant replies or tool calls. Keywords are highlighted and you can jump between matches.
-- **Resume**: resume a session in Terminal, iTerm2, Ghostty or cmux, or just copy the resume command.
+- **Search**: search titles and conversations by keyword, including Chinese; separate keywords with spaces. Filter by agent, working directory and recent days. Results are sorted by relevance: matches in titles and your own prompts come first, and recently updated sessions move up a little. You can also sort by last update.
+- **View**: the full conversation, or only user messages, assistant replies or tool calls. Keywords are highlighted and you can jump between matches. You can give a session an alias; it is stored only in this tool and counts as the title in search.
+- **Resume**: resume a session in Terminal, iTerm2, Ghostty or cmux, or just copy the resume command. The Settings page only lets you choose installed terminals, and the first run picks an installed one automatically.
 - **Fork**: start a new session from an existing one and leave the original unchanged. Claude Code, Codex and Grok Build use their own fork commands; OpenCode opens the fork in its minimal `mini` interface; Gemini CLI has no fork command, so the session file is imported and only text messages are kept.
 - **Hand off**: pass a session to another agent to continue.
 - **Export**: Markdown or JSON.
 - **Cleanup and trash**: move sessions to the trash in bulk by conditions, then restore them or delete them permanently. Deletion has two levels: first delete the original session from the agent while this tool keeps the conversation text for search and viewing; when you no longer need it, delete the kept record too. Deleting OpenCode sessions is not supported yet.
-- **Sync**: syncs when the service starts and on a schedule (every 10 minutes by default); change it on the Settings page.
+- **Sync**: syncs when the service starts and on a schedule (every 10 minutes by default); change it on the Settings page. Syncing only reads local files: it calls no AI and uses no tokens.
 - **Interface**: Chinese and English UI, light and dark appearance. Both are chosen on the Settings page and follow your system by default.
 - **Integrations**: Raycast, Alfred and scripts can search and resume sessions through the local API. The API page in the web UI documents it with copyable examples.
 
@@ -61,7 +61,7 @@ About Gemini CLI: Gemini CLI cleans up old sessions by its retention period ever
 
 ## Raycast extension
 
-The `raycast/` folder holds the companion Raycast extension: search sessions in Raycast, press Return to resume one in the terminal, ⌘⇧F to fork it, or ⌘O to open it in the web page. Its language follows the service's language setting.
+The `raycast/` folder holds the companion Raycast extension: search sessions in Raycast, press Return to resume one in the terminal, ⌘⇧F to fork it, ⌘O to open it in the web page, ⌘E to give it an alias, or ⌘R to refresh the sources right away. Its language follows the service's language setting.
 
 Run the service first and install [Node.js](https://nodejs.org/), then:
 

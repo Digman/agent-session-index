@@ -13,6 +13,8 @@ use super::{Source, content_text, file_present, non_empty, truncate_chars};
 use crate::model::{Agent, Block, Detection, Message, ParsedSession, Role, SessionMeta, SessionStub};
 
 const TITLE_FROM_PROMPT_CHARS: usize = 80;
+/// 以用户身份写入、实为 OpenCode 展开的内容(斜杠命令与 skill 正文、系统提醒)的开头；这些消息记为系统消息。
+const INJECTED_PREFIXES: [&str; 4] = ["<auto-slash-command>", "<skill-instruction>", "<system-reminder>", "<available_skills>"];
 
 /// OpenCode 数据源。一期不支持删除(方案 12.3)，`trash_plan` 使用默认的 None。
 pub struct OpenCodeSource {
@@ -109,7 +111,15 @@ impl Source for OpenCodeSource {
         }
         let mut ordered: Vec<(String, (i64, i64, Message))> = records.into_iter().collect();
         ordered.sort_by(|a, b| (a.1.0, a.1.1, &a.0).cmp(&(b.1.0, b.1.1, &b.0)));
-        let messages: Vec<Message> = ordered.into_iter().map(|(_, (_, _, m))| m).collect();
+        let messages: Vec<Message> = ordered
+            .into_iter()
+            .map(|(_, (_, _, mut m))| {
+                if m.role == Role::User && INJECTED_PREFIXES.iter().any(|p| m.text().trim_start().starts_with(p)) {
+                    m.role = Role::System;
+                }
+                m
+            })
+            .collect();
 
         let mut meta = SessionMeta::new(Agent::OpenCode, id);
         meta.cwd = Some(row.directory).filter(|d| !d.is_empty());
@@ -391,6 +401,24 @@ mod tests {
         assert_eq!(texts, vec!["同一时间第一条", "同一时间第二条", "压缩摘要"]);
         assert_eq!(s.messages[1].blocks[2], Block::ToolResult { output: "内容".into(), is_error: true });
         assert_eq!(s.messages[2].role, Role::System);
+    }
+
+    #[test]
+    fn injected_user_parts_are_system() {
+        let fx = fixture();
+        fx.session("session_v2", "s", None);
+        fx.v1("s", "m1", "user", 100, &[
+            json!({"type":"text","text":"<auto-slash-command>\n# /gitlab-commit-helper Command"}),
+            json!({"type":"text","text":"<skill-instruction>\nBase directory for this skill"}),
+        ]);
+        fx.v1("s", "m2", "user", 200, &[json!({"type":"text","text":"<system-reminder>\n提醒</system-reminder>"})]);
+        fx.v1("s", "m3", "user", 300, &[json!({"type":"text","text":"我的问题"})]);
+        fx.v2("s", "m4", "user", 4, 400, json!({"text":"<skill-instruction>\n另一段 skill 正文"}));
+        let s = load(&fx.source(), "s");
+        let roles: Vec<Role> = s.messages.iter().map(|m| m.role).collect();
+        assert_eq!(roles, vec![Role::System, Role::System, Role::User, Role::System]);
+        assert_eq!(s.meta.first_prompt, "我的问题");
+        assert_eq!(s.meta.user_message_count, 1);
     }
 
     #[test]

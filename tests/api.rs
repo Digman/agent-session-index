@@ -196,6 +196,68 @@ async fn import_then_search_finds_fixture() {
 }
 
 #[tokio::test]
+async fn sync_wait_returns_after_new_session_indexed() {
+    let a = app();
+    a.import("claude").await;
+    let line = json!({"type":"user","cwd":a.root.join("work"),"timestamp":"2026-11-30T01:00:00Z","origin":{"kind":"human"},
+                      "message":{"content":"刚刚新建的会话"}});
+    std::fs::write(a.root.join("claude/projects/-work/c-222.jsonl"), format!("{line}\n")).unwrap();
+    let (s, status) = a.send("POST", "/api/sync", json!({"wait": true})).await;
+    assert_eq!(s, StatusCode::OK, "{status}");
+    assert_eq!(status["running"], false);
+    assert_eq!(status["last"]["claude"]["scanned"], 2);
+    // 返回时新会话已写入索引，立即能搜到。
+    let (_, page) = a.get("/api/sessions?q=%E5%88%9A%E5%88%9A%E6%96%B0%E5%BB%BA").await; // 刚刚新建
+    assert_eq!(page["total"], 1);
+}
+
+#[tokio::test]
+async fn alias_set_clear_and_validate() {
+    let a = app();
+    a.import("claude").await;
+    let uri = "/api/sessions/claude/c-111/alias";
+    let (s, r) = a.send("PUT", uri, json!({"alias": "  起个名  "})).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["alias"], "起个名");
+    let (_, detail) = a.get("/api/sessions/claude/c-111").await;
+    assert_eq!(detail["alias"], "起个名");
+    let (_, page) = a.get("/api/sessions?q=%E8%B5%B7%E4%B8%AA%E5%90%8D").await; // 起个名
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["items"][0]["alias"], "起个名");
+    // 长度按字符计：80 个汉字可以，81 个不行。
+    let (s, _) = a.send("PUT", uri, json!({"alias": "字".repeat(80)})).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = a.send("PUT", uri, json!({"alias": "字".repeat(81)})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, r) = a.send("PUT", uri, json!({"alias": ""})).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(r["alias"].is_null());
+    let (_, detail) = a.get("/api/sessions/claude/c-111").await;
+    assert!(detail["alias"].is_null());
+    let (s, _) = a.send("PUT", "/api/sessions/claude/nope/alias", json!({"alias": "x"})).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = a.send("PUT", uri, json!({"alias": "x", "title": "y"})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn search_sort_param_and_match_field() {
+    let a = app();
+    a.import("claude").await;
+    let hits = "/api/sessions?q=%E5%9B%9E%E8%B0%83"; // 回调
+    let (_, page) = a.get(hits).await;
+    let matched = page["items"][0]["match"].as_str().unwrap().to_string();
+    assert!(["title", "first_prompt", "user", "assistant", "other"].contains(&matched.as_str()), "{matched}");
+    let (s, by_time) = a.get(&format!("{hits}&sort=updated")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(by_time["total"], page["total"]);
+    let (s, _) = a.get(&format!("{hits}&sort=bogus")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (_, all) = a.get("/api/sessions").await;
+    assert!(all["items"][0]["match"].is_null());
+}
+
+#[tokio::test]
 async fn detail_includes_fingerprint_and_deletable() {
     let a = app();
     a.import("claude").await;
@@ -318,12 +380,23 @@ async fn settings_terminal_editable_file_only_fields_rejected() {
         let (s, r) = a.send("PUT", "/api/settings", body.clone()).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body} -> {r}");
     }
-    let (s, _) = a.send("PUT", "/api/settings", json!({"terminal": "ghostty"})).await;
+    // 终端(Terminal.app)始终可用；iTerm2、Ghostty、cmux 是否可用取决于本机安装，不在这里断言。
+    let (s, _) = a.send("PUT", "/api/settings", json!({"terminal": "terminal"})).await;
     assert_eq!(s, StatusCode::OK);
     let (_, settings) = a.get("/api/settings").await;
-    assert_eq!(settings["terminal"], "ghostty");
+    assert_eq!(settings["terminal"], "terminal");
     let saved = std::fs::read_to_string(a.root.join("config.toml")).unwrap();
-    assert!(saved.contains("terminal = \"ghostty\""));
+    assert!(saved.contains("terminal = \"terminal\""));
+}
+
+#[tokio::test]
+async fn settings_lists_terminal_availability() {
+    let a = app();
+    let (_, settings) = a.get("/api/settings").await;
+    let terminals = settings["terminals"].as_array().unwrap();
+    let ids: Vec<&str> = terminals.iter().map(|t| t["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["terminal", "iterm2", "ghostty", "cmux"]);
+    assert!(terminals[0]["error"].is_null());
 }
 
 /// 读取 dry-run 生成的启动脚本正文。

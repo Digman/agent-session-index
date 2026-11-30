@@ -38,6 +38,8 @@ export interface SessionMeta {
 
 export interface SearchItem {
   meta: SessionMeta;
+  /** 在 Agent Session Index 中起的别名，没有时为 null；显示时优先于 meta.title。旧版服务没有这个字段。 */
+  alias?: string | null;
   /** active：原始会话存在；missing：原始会话已不存在，不能恢复。 */
   status: string;
   snippet: { text: string; highlights: [number, number][] };
@@ -130,9 +132,23 @@ async function fetchToken(base: string): Promise<string> {
 }
 
 /**
- * 在终端中恢复会话；fork 为 true 时改为基于原会话开一个新会话，原会话不变；dryRun 为 true 时只生成命令不打开终端。
- * 每次都现取令牌；遇到 403(取令牌之后服务刚好重启)时重取一次再试。
+ * 带令牌调用写接口并读取 JSON 响应。每次都现取令牌；遇到 403(取令牌之后服务刚好重启)时重取一次再试。
+ * 不带 Origin，服务对没有 Origin 的本机请求只校验令牌。
  */
+async function sendWithToken(base: string, method: "POST" | "PUT", path: string, body: unknown): Promise<unknown> {
+  for (let attempt = 0; ; attempt++) {
+    const token = await fetchToken(base);
+    const resp = await fetch(`${base}${path}`, {
+      method,
+      headers: { "X-Agent-Session-Index-Token": token, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (resp.status === 403 && attempt === 0) continue;
+    return readJson(resp);
+  }
+}
+
+/** 在终端中恢复会话；fork 为 true 时改为基于原会话开一个新会话，原会话不变；dryRun 为 true 时只生成命令不打开终端。 */
 export async function launchSession(
   base: string,
   agent: string,
@@ -140,17 +156,31 @@ export async function launchSession(
   dryRun: boolean,
   fork = false,
 ): Promise<LaunchResult> {
-  const url = `${base}/api/sessions/${agent}/${encodeURIComponent(nativeId)}/launch`;
-  for (let attempt = 0; ; attempt++) {
-    const token = await fetchToken(base);
-    const resp = await fetch(url, {
-      method: "POST",
-      headers: { "X-Agent-Session-Index-Token": token, "Content-Type": "application/json" },
-      body: JSON.stringify({ dry_run: dryRun, fork }),
-    });
-    if (resp.status === 403 && attempt === 0) continue;
-    return (await readJson(resp)) as LaunchResult;
-  }
+  const path = `/api/sessions/${agent}/${encodeURIComponent(nativeId)}/launch`;
+  return (await sendWithToken(base, "POST", path, { dry_run: dryRun, fork })) as LaunchResult;
+}
+
+/** 一个数据源(agent)最近一次同步的结果。 */
+export interface SyncReport {
+  agent: AgentId;
+  scanned: number;
+  updated: number;
+  missing: number;
+  errors: string[];
+}
+
+/** 立即刷新全部已导入的数据源，等同步完成后返回各数据源的结果。 */
+export async function syncSources(base: string): Promise<SyncReport[]> {
+  const status = (await sendWithToken(base, "POST", "/api/sync", { wait: true })) as {
+    last: Record<string, SyncReport>;
+  };
+  return Object.values(status.last);
+}
+
+/** 设置会话别名，空字符串表示删除；返回服务保存的别名(去掉首尾空白，删除时为 null)。别名只存在服务中，不改动 agent 的会话。 */
+export async function setAlias(base: string, agent: string, nativeId: string, alias: string): Promise<string | null> {
+  const path = `/api/sessions/${agent}/${encodeURIComponent(nativeId)}/alias`;
+  return ((await sendWithToken(base, "PUT", path, { alias })) as { alias: string | null }).alias;
 }
 
 /** 把错误转成给你看的说明：连不上服务时提示启动服务或检查地址，其他错误用原文。 */

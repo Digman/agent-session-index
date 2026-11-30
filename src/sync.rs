@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use serde::Serialize;
 
-use crate::index::{Index, STATUS_MISSING, SessionRecord};
+use crate::index::{Index, PARSE_VERSION, STATUS_MISSING, SessionRecord};
 use crate::model::Agent;
 use crate::sources::Source;
 
@@ -51,10 +51,14 @@ pub fn sync_agent(index: &mut Index, source: &dyn Source, progress: &dyn Fn(usiz
             return report;
         }
     };
-    // 指纹变化、新出现，或此前被标记为 missing 后重新出现的会话需要重新解析。
+    // 指纹变化、新出现、此前被标记为 missing 后重新出现，或按旧版解析规则写入的会话需要重新解析。
     let changed: Vec<_> = stubs
         .iter()
-        .filter(|s| known.get(&s.native_id).is_none_or(|(fp, status)| *fp != s.fingerprint || status == STATUS_MISSING))
+        .filter(|s| {
+            known.get(&s.native_id).is_none_or(|(fp, status, version)| {
+                *fp != s.fingerprint || status == STATUS_MISSING || *version < PARSE_VERSION
+            })
+        })
         .collect();
     let total = changed.len();
     let mut batch = Vec::with_capacity(BATCH_SIZE);
@@ -195,6 +199,20 @@ pub(crate) mod tests {
         let r = sync_agent(&mut index, &src, &|_, _| {});
         assert_eq!(r.updated, 1);
         assert_eq!(index.get_session(Agent::Claude, "a").unwrap().unwrap().meta.title, "新");
+    }
+
+    #[test]
+    fn stale_parse_version_reloaded_once() {
+        let (_d, mut index) = temp_index();
+        let src = FakeSource::default();
+        src.set(&[("a", "1", "旧规则解析")]);
+        sync_agent(&mut index, &src, &|_, _| {});
+        // 解析规则升级前写入的会话：指纹不变，但解析版本落后。
+        index.conn().execute("UPDATE sessions SET parse_version = 0", []).unwrap();
+        src.set(&[("a", "1", "新规则解析")]);
+        assert_eq!(sync_agent(&mut index, &src, &|_, _| {}).updated, 1);
+        assert_eq!(index.get_session(Agent::Claude, "a").unwrap().unwrap().meta.title, "新规则解析");
+        assert_eq!(sync_agent(&mut index, &src, &|_, _| {}).updated, 0);
     }
 
     #[test]
