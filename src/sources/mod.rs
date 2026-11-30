@@ -1,10 +1,12 @@
 //! 数据源适配器：每个 agent 一个实现，只读解析原始数据(方案第 5、6 节)。
 
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod gemini;
 pub mod grok;
 pub mod opencode;
+pub mod zcode;
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -16,7 +18,7 @@ use crate::config::Config;
 use crate::model::{Agent, Detection, ParsedSession, SessionMeta, SessionStub};
 use crate::trash::TrashPlan;
 
-/// 统一的数据源接口；五个实现，各自只读访问对应 agent 的原始数据。
+/// 统一的数据源接口；每个 agent 一个实现，各自只读访问对应 agent 的原始数据。
 pub trait Source: Send + Sync {
     /// 适配器对应的 agent。
     fn agent(&self) -> Agent;
@@ -39,7 +41,7 @@ pub trait Source: Send + Sync {
     }
 }
 
-/// 按配置创建五个适配器，顺序与 `Agent::ALL` 一致。
+/// 按配置创建全部适配器，顺序与 `Agent::ALL` 一致。
 pub fn build_sources(config: &Config) -> Vec<Box<dyn Source>> {
     let home = |a: Agent| config.agent(a).home.clone();
     vec![
@@ -48,7 +50,14 @@ pub fn build_sources(config: &Config) -> Vec<Box<dyn Source>> {
         Box::new(opencode::OpenCodeSource::new(home(Agent::OpenCode))),
         Box::new(grok::GrokSource::new(home(Agent::Grok))),
         Box::new(gemini::GeminiSource::new(home(Agent::Gemini))),
+        Box::new(zcode::ZCodeSource::new(home(Agent::ZCode))),
+        Box::new(antigravity::AntigravitySource::new(home(Agent::Antigravity))),
     ]
+}
+
+/// 不能从命令行 fork 的 agent 拒绝 fork 时的冲突错误，文字取登记表的 `fork_note`(说明替代办法)。
+pub(crate) fn no_cli_fork(agent: Agent) -> anyhow::Error {
+    crate::error::conflict(agent.spec().fork_note.map(|f| f()).unwrap_or_default())
 }
 
 /// 取某个 agent 的适配器。

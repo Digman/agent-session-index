@@ -11,13 +11,14 @@ if (!compiledDir) {
 const {
   DEFAULT_SERVICE_URL,
   describeError,
+  fetchAgents,
   launchSession,
   normalizeServiceUrl,
   parseToken,
   searchSessions,
   searchUrl,
   setAlias,
-  shortPath,
+  snippetMarkdown,
   syncSources,
   webUrl,
   parseLang,
@@ -76,12 +77,6 @@ test("searchUrl and webUrl encode query and session key", () => {
     webUrl("http://127.0.0.1:7788", "codex", "x", "回调"),
     "http://127.0.0.1:7788/#/sessions?q=%E5%9B%9E%E8%B0%83&s=codex%2Fx",
   );
-});
-
-test("shortPath keeps the last two segments", () => {
-  assert.equal(shortPath("/Users/me/115/project/go-worker-115"), "…/project/go-worker-115");
-  assert.equal(shortPath("/tmp"), "/tmp");
-  assert.equal(shortPath(""), "");
 });
 
 test("searchSessions returns items and total from the service", async () => {
@@ -233,4 +228,69 @@ test("setAlias sends PUT with the token and returns the saved alias", async () =
   } finally {
     await svc.close();
   }
+});
+
+test("fetch_agents_reads_service_list", async () => {
+  const list = [
+    {
+      id: "claude",
+      name: "Claude Code",
+      icon: "claude",
+      icon_dark: null,
+      deletable: true,
+      forkable: true,
+      desktop_app: false,
+      fork_note: null,
+    },
+    {
+      id: "zcode",
+      name: "ZCode",
+      icon: "zcode",
+      icon_dark: null,
+      deletable: false,
+      forkable: false,
+      desktop_app: true,
+      fork_note: "说明",
+    },
+  ];
+  const svc = await fakeService(() => [200, list]);
+  try {
+    assert.deepEqual(await fetchAgents(svc.base), [
+      { id: "claude", name: "Claude Code", forkable: true, desktop_app: false, fork_note: null },
+      { id: "zcode", name: "ZCode", forkable: false, desktop_app: true, fork_note: "说明" },
+    ]);
+    assert.equal(svc.requests[0].url, "/api/agents");
+  } finally {
+    await svc.close();
+  }
+});
+
+test("fetch_agents_falls_back_on_old_service", async () => {
+  const svc = await fakeService(() => [404, { error: "not found" }]);
+  try {
+    const agents = await fetchAgents(svc.base);
+    assert.equal(agents.length, 5);
+    assert.equal(agents[0].name, "Claude Code");
+    assert.ok(agents.every((a) => a.fork_note === null && a.forkable === true && a.desktop_app === false));
+  } finally {
+    await svc.close();
+  }
+  // 1.1.0 的服务有登记表但没有 forkable：Fork 照常显示。
+  const old = await fakeService(() => [
+    200,
+    [{ id: "claude", name: "Claude Code", icon: "claude", icon_dark: null, deletable: true, fork_note: null }],
+  ]);
+  try {
+    assert.deepEqual(await fetchAgents(old.base), [
+      { id: "claude", name: "Claude Code", forkable: true, desktop_app: false, fork_note: null },
+    ]);
+  } finally {
+    await old.close();
+  }
+});
+
+test("snippet_markdown_bolds_highlights_and_escapes", () => {
+  // highlights 按字符(码点)计：表情占一个字符；Markdown 特殊字符原样显示。
+  assert.equal(snippetMarkdown({ text: "😀支付_回调 *超时*", highlights: [[1, 3]] }), "😀**支付**\\_回调 \\*超时\\*");
+  assert.equal(snippetMarkdown({ text: "没有命中", highlights: [] }), "没有命中");
 });

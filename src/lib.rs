@@ -1,3 +1,4 @@
+pub mod agents;
 pub mod config;
 pub mod error;
 pub mod i18n;
@@ -5,8 +6,10 @@ pub mod index;
 pub mod launch;
 pub mod model;
 pub mod render;
+pub mod service;
 pub mod sources;
 pub mod sync;
 pub mod trash;
+pub mod upgrade;
 pub mod worker;
 pub mod web;

@@ -16,8 +16,10 @@ export const DEFAULT_SERVICE_URL = "http://127.0.0.1:7788";
 const LOCAL_HOSTS = new Set(["127.0.0.1", "localhost"]);
 const localOnly = () => t("服务地址只能是本机地址，例如 http://127.0.0.1:7788");
 
-export type AgentId = "claude" | "codex" | "opencode" | "grok" | "gemini";
+/** agent 标识，例如 claude；新版服务可能有扩展不认识的 agent。 */
+export type AgentId = string;
 
+/** 扩展内置的五家名称与图标(assets/agent-<标识>.png)；连旧版服务、取不到登记表时用名称兜底。 */
 export const AGENT_NAMES: Record<AgentId, string> = {
   claude: "Claude Code",
   codex: "Codex",
@@ -99,12 +101,6 @@ export function webUrl(base: string, agent: string, nativeId: string, query: str
   return `${base}/#/sessions?${params}`;
 }
 
-/** 长路径只留最后两段，例如 …/project/go-worker-115。 */
-export function shortPath(path: string): string {
-  const parts = path.split("/").filter(Boolean);
-  return parts.length > 2 ? `…/${parts.slice(-2).join("/")}` : path;
-}
-
 /** 读取 JSON 响应；非 2xx 时抛出服务返回的说明(服务按自己的语言设置返回)。 */
 async function readJson(resp: Response): Promise<unknown> {
   const data = (await resp.json().catch(() => ({}))) as { error?: string };
@@ -115,6 +111,46 @@ async function readJson(resp: Response): Promise<unknown> {
 /** 搜索会话；signal 用于在输入变化时放弃旧请求。 */
 export async function searchSessions(base: string, query: string, signal?: AbortSignal): Promise<SearchPage> {
   return (await readJson(await fetch(searchUrl(base, query), { signal }))) as SearchPage;
+}
+
+/**
+ * 服务登记表中的一个 agent(`GET /api/agents`)：forkable 为能否从命令行 fork；desktop_app 为恢复时在桌面版中
+ * 打开会话的工作目录(不开终端)；fork_note 为 fork 方式与其他几家不同时的说明。
+ */
+export interface AgentInfo {
+  id: AgentId;
+  name: string;
+  forkable: boolean;
+  desktop_app: boolean;
+  fork_note: string | null;
+}
+
+/** 读取服务的 agent 登记表；旧版服务没有该接口或请求失败时返回内置五家，缺少 forkable、desktop_app 时按原行为处理。 */
+export async function fetchAgents(base: string): Promise<AgentInfo[]> {
+  const builtin = Object.entries(AGENT_NAMES).map(([id, name]) => ({
+    id,
+    name,
+    forkable: true,
+    desktop_app: false,
+    fork_note: null,
+  }));
+  try {
+    const resp = await fetch(`${base}/api/agents`);
+    if (!resp.ok) return builtin;
+    const list = (await resp.json()) as (Omit<AgentInfo, "forkable" | "desktop_app"> & {
+      forkable?: boolean;
+      desktop_app?: boolean;
+    })[];
+    return list.map(({ id, name, forkable, desktop_app, fork_note }) => ({
+      id,
+      name,
+      forkable: forkable ?? true,
+      desktop_app: desktop_app ?? false,
+      fork_note,
+    }));
+  } catch {
+    return builtin;
+  }
 }
 
 /** 读取首页，取出访问令牌与服务界面语言；首页不是本服务时两者都为 null。 */
@@ -190,4 +226,20 @@ export function describeError(err: unknown): string {
     return t("Agent 会话索引服务没有运行。请先启动 agent-session-index，或在扩展设置中检查服务地址。");
   }
   return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * 命中摘要转为 Markdown：命中的关键词加粗，其余文字中的 Markdown 特殊字符转义后原样显示。
+ * `highlights` 是按字符(码点)计的 `[起, 止)` 区间，与服务接口一致。
+ */
+export function snippetMarkdown(snippet: { text: string; highlights: [number, number][] }): string {
+  const chars = Array.from(snippet.text);
+  const escape = (s: string) => s.replace(/[\\`*_{}[\]()#+\-.!|<>~]/g, "\\$&");
+  let out = "";
+  let pos = 0;
+  for (const [s, e] of snippet.highlights) {
+    out += escape(chars.slice(pos, s).join("")) + `**${escape(chars.slice(s, e).join(""))}**`;
+    pos = e;
+  }
+  return out + escape(chars.slice(pos).join(""));
 }

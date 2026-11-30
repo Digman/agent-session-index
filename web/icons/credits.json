@@ -72,6 +72,30 @@
    "url": "https://github.com/gilbarbara/logos",
    "trademark": true,
    "markUrl": "https://deepmind.google/technologies/gemini/"
+  },
+  {
+   "file": "zcode.svg",
+   "icon": "logos:z-ai",
+   "name": "Z.ai (ZCode)",
+   "kind": "colour",
+   "source": "gilbarbara/logos@875d71c5a8e4aa90a33f8b3ea15b8945de9cc183",
+   "author": "Gil Barbara",
+   "licence": "CC0-1.0",
+   "url": "https://github.com/gilbarbara/logos",
+   "trademark": true,
+   "markUrl": "https://z.ai"
+  },
+  {
+   "file": "antigravity.svg",
+   "icon": "logos:antigravity",
+   "name": "Antigravity",
+   "kind": "colour",
+   "source": "gilbarbara/logos@875d71c5a8e4aa90a33f8b3ea15b8945de9cc183",
+   "author": "Gil Barbara",
+   "licence": "CC0-1.0",
+   "url": "https://github.com/gilbarbara/logos",
+   "trademark": true,
+   "markUrl": "https://antigravity.google"
   }
  ]
 }

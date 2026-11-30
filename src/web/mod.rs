@@ -84,6 +84,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index_html))
         .route("/assets/{*path}", get(asset))
+        .route("/api/agents", get(api::agents))
         .route("/api/sources", get(api::sources))
         .route("/api/sources/{agent}/import", post(api::import))
         .route("/api/sync", post(api::sync))

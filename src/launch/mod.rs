@@ -19,6 +19,8 @@ pub struct LaunchPlan {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub title: String,
+    /// 启动前复制到剪贴板的文字(接续到不能带初始提问的 agent 时放交接提示)。
+    pub clipboard: Option<String>,
 }
 
 /// 已生成的启动脚本及终端中要输入的命令。
@@ -77,8 +79,9 @@ pub fn is_safe_outer_path(p: &Path) -> bool {
     p.to_str().is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-')))
 }
 
-/// 在 `launch_dir` 下生成一次性启动脚本(权限 0700，文件名为 16 位随机十六进制)。
-pub fn write_launch_script(launch_dir: &Path, cwd: &Path, program: &Path, args: &[String]) -> Result<PathBuf> {
+/// 在 `launch_dir` 下生成一次性启动脚本(权限 0700，文件名为 16 位随机十六进制)；`clipboard` 有值时
+/// 在启动程序前用 pbcopy 把它复制到剪贴板。
+pub fn write_launch_script(launch_dir: &Path, cwd: &Path, program: &Path, args: &[String], clipboard: Option<&str>) -> Result<PathBuf> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     std::fs::DirBuilder::new()
@@ -87,7 +90,11 @@ pub fn write_launch_script(launch_dir: &Path, cwd: &Path, program: &Path, args: 
         .create(launch_dir)
         .with_context(|| crate::t!("创建启动脚本目录失败：{}", "Failed to create the launch script directory: {}", launch_dir.display()))?;
     let mut body = String::from("#!/bin/sh\nrm -- \"$0\" || exit 1\n");
-    body.push_str(&format!("cd -- {} || exit 1\nexec {}", sh_quote(&cwd.to_string_lossy()), sh_quote(&program.to_string_lossy())));
+    body.push_str(&format!("cd -- {} || exit 1\n", sh_quote(&cwd.to_string_lossy())));
+    if let Some(text) = clipboard {
+        body.push_str(&format!("printf '%s' {} | /usr/bin/pbcopy\n", sh_quote(text)));
+    }
+    body.push_str(&format!("exec {}", sh_quote(&program.to_string_lossy())));
     for a in args {
         body.push(' ');
         body.push_str(&sh_quote(a));
@@ -131,7 +138,7 @@ pub fn prepare(plan: &LaunchPlan, launch_dir: &Path) -> Result<PreparedLaunch> {
             )
         );
     }
-    let script = write_launch_script(launch_dir, &plan.cwd, &plan.program, &plan.args)?;
+    let script = write_launch_script(launch_dir, &plan.cwd, &plan.program, &plan.args, plan.clipboard.as_deref())?;
     Ok(PreparedLaunch { command: format!("/bin/sh {}", script.display()), script })
 }
 
@@ -165,7 +172,7 @@ mod tests {
         let cwd = dir.path().join("dir with 'quote' 空格");
         std::fs::create_dir(&cwd).unwrap();
         let launch = dir.path().join("launch");
-        let script = write_launch_script(&launch, &cwd, &stub_program(dir.path()), &tricky_args()).unwrap();
+        let script = write_launch_script(&launch, &cwd, &stub_program(dir.path()), &tricky_args(), None).unwrap();
         let out = dir.path().join("out.txt");
         let status = std::process::Command::new("/bin/sh").arg(&script).env("OUT", &out).status().unwrap();
         assert!(status.success());
@@ -179,7 +186,7 @@ mod tests {
     fn script_exits_when_self_delete_fails() {
         let dir = tempfile::tempdir().unwrap();
         let launch = dir.path().join("launch");
-        let script = write_launch_script(&launch, dir.path(), &stub_program(dir.path()), &[]).unwrap();
+        let script = write_launch_script(&launch, dir.path(), &stub_program(dir.path()), &[], None).unwrap();
         std::fs::set_permissions(&launch, std::fs::Permissions::from_mode(0o500)).unwrap();
         let out = dir.path().join("out.txt");
         let status = std::process::Command::new("/bin/sh").arg(&script).env("OUT", &out).status().unwrap();
@@ -191,7 +198,7 @@ mod tests {
     #[test]
     fn script_passes_sh_n_and_is_private() {
         let dir = tempfile::tempdir().unwrap();
-        let script = write_launch_script(&dir.path().join("l"), dir.path(), Path::new("/bin/echo"), &tricky_args()).unwrap();
+        let script = write_launch_script(&dir.path().join("l"), dir.path(), Path::new("/bin/echo"), &tricky_args(), None).unwrap();
         assert!(std::process::Command::new("/bin/sh").arg("-n").arg(&script).status().unwrap().success());
         assert_eq!(std::fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o700);
         let name = script.file_name().unwrap().to_str().unwrap();
@@ -199,10 +206,18 @@ mod tests {
     }
 
     #[test]
+    fn script_copies_clipboard_text_before_exec() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_launch_script(dir.path(), dir.path(), Path::new("/bin/echo"), &[], Some("交接 'x'")).unwrap();
+        let body = std::fs::read_to_string(&script).unwrap();
+        assert!(body.ends_with("printf '%s' '交接 '\\''x'\\''' | /usr/bin/pbcopy\nexec '/bin/echo'\n"), "{body}");
+    }
+
+    #[test]
     fn prepare_builds_plain_command() {
         let dir = tempfile::tempdir().unwrap();
         let launch = dir.path().canonicalize().unwrap().join("launch");
-        let plan = LaunchPlan { cwd: dir.path().to_path_buf(), program: "/bin/echo".into(), args: vec![], title: "t".into() };
+        let plan = LaunchPlan { cwd: dir.path().to_path_buf(), program: "/bin/echo".into(), args: vec![], title: "t".into(), clipboard: None };
         let p = prepare(&plan, &launch).unwrap();
         assert_eq!(p.command, format!("/bin/sh {}", p.script.display()));
     }
@@ -211,7 +226,7 @@ mod tests {
     fn unsafe_outer_path_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let launch = dir.path().join("带 空格");
-        let plan = LaunchPlan { cwd: dir.path().to_path_buf(), program: "/bin/echo".into(), args: vec![], title: "t".into() };
+        let plan = LaunchPlan { cwd: dir.path().to_path_buf(), program: "/bin/echo".into(), args: vec![], title: "t".into(), clipboard: None };
         let err = prepare(&plan, &launch).unwrap_err().to_string();
         assert!(err.contains("数据目录路径包含特殊字符"), "{err}");
         assert!(is_safe_outer_path(Path::new("/Users/a/.local/share/agent-session-index/launch/0a1b.sh")));
@@ -221,7 +236,7 @@ mod tests {
     #[test]
     fn missing_cwd_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        let plan = LaunchPlan { cwd: dir.path().join("gone"), program: "/bin/echo".into(), args: vec![], title: "t".into() };
+        let plan = LaunchPlan { cwd: dir.path().join("gone"), program: "/bin/echo".into(), args: vec![], title: "t".into(), clipboard: None };
         let err = prepare(&plan, &dir.path().join("l")).unwrap_err().to_string();
         assert!(err.starts_with("工作目录已不存在："), "{err}");
     }
@@ -288,7 +303,7 @@ mod tests {
     #[test]
     fn cleanup_removes_only_old_scripts() {
         let dir = tempfile::tempdir().unwrap();
-        let script = write_launch_script(dir.path(), dir.path(), Path::new("/bin/echo"), &[]).unwrap();
+        let script = write_launch_script(dir.path(), dir.path(), Path::new("/bin/echo"), &[], None).unwrap();
         cleanup_old_scripts(dir.path(), Duration::from_secs(3600));
         assert!(script.exists());
         cleanup_old_scripts(dir.path(), Duration::ZERO);

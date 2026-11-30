@@ -150,7 +150,7 @@ pub fn gemini_launch_plan(env: &GeminiEnv, self_exe: &Path, gemini_bin: &Path, c
         s(gemini_bin),
     ];
     args.extend(gemini_args.iter().cloned());
-    LaunchPlan { cwd: cwd.to_path_buf(), program: self_exe.to_path_buf(), args, title: title.to_string() }
+    LaunchPlan { cwd: cwd.to_path_buf(), program: self_exe.to_path_buf(), args, title: title.to_string(), clipboard: None }
 }
 
 /// `gemini-exec` 子命令的参数。

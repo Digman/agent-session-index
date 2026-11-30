@@ -5,13 +5,9 @@
 import { LANG, t } from './i18n.js';
 
 const TOKEN = document.querySelector('meta[name="agent-session-index-token"]').content;
-const AGENTS = {
-  claude: 'Claude Code',
-  codex: 'Codex',
-  opencode: 'OpenCode',
-  grok: 'Grok Build',
-  gemini: 'Gemini CLI',
-};
+// agent 名单来自服务端登记表(GET /api/agents)，读到后才渲染页面；新增 agent 时网页不用改。
+const AGENT_SPECS = Object.fromEntries((await (await fetch('/api/agents')).json()).map((a) => [a.id, a]));
+const AGENTS = Object.fromEntries(Object.values(AGENT_SPECS).map((a) => [a.id, a.name]));
 const TERMINALS = { terminal: 'Terminal', iterm2: 'iTerm2', ghostty: 'Ghostty', cmux: 'cmux' };
 const ONE_SHOT_HINT = t('命令只能使用一次，再次使用请重新复制');
 const RECENT_MS = 5 * 60 * 1000;
@@ -95,7 +91,9 @@ const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
  */
 function agentIcon(agent) {
   const img = (file, cls) => h('img', { class: `agent-icon ${cls}`, src: `/assets/icons/${file}.svg`, alt: '', width: 16, height: 16, decoding: 'async' });
-  return agent === 'codex' ? [img('codex', 'codex codex-light'), img('codex-dark', 'codex codex-dark')] : img(agent, agent);
+  const spec = AGENT_SPECS[agent];
+  if (!spec) return img(agent, agent);
+  return spec.icon_dark ? [img(spec.icon, `${agent} icon-light`), img(spec.icon_dark, `${agent} icon-dark`)] : img(spec.icon, agent);
 }
 
 let toastTimer;
@@ -142,6 +140,11 @@ function confirmDialog(title, lines, okText, danger = false) {
 
 async function copyText(text) {
   await navigator.clipboard.writeText(text);
+}
+
+/** 复制会话 ID，方便在终端执行 `codex resume <ID>` 或在 agent 中输入 `/resume <ID>`。 */
+function copySessionId(id) {
+  copyText(id).then(() => toast(t('已复制会话 ID')), () => toast(t('复制失败，请手动选择文字复制'), true));
 }
 
 /** 只有图标的小按钮；label 同时作为读屏名称和悬停提示。 */
@@ -487,6 +490,11 @@ function renderResults() {
           it.status === 'missing' ? h('span', { class: 'badge warn', text: t('原始会话已不存在') }) : null,
           m.archived ? h('span', { class: 'badge', text: t('已归档') }) : null,
           m.content_level === 'preview' ? h('span', { class: 'badge', text: t('仅预览') }) : null,
+          // 只显示前 8 个字符；点击只复制完整 ID，不打开会话。放在路径前，空间不够时由路径省略。
+          h('button', {
+            class: 'sid', type: 'button', tabindex: '-1', title: t('会话 ID：{id}，点击复制', { id: m.native_id }),
+            onclick: (e) => { e.stopPropagation(); copySessionId(m.native_id); },
+          }, m.native_id.slice(0, 8)),
           m.cwd ? h('span', { class: 'path', title: m.cwd, text: shortPath(m.cwd) }) : null,
         ),
         snippetNode(it.snippet),
@@ -591,17 +599,24 @@ function renderDetail(pane, d, terms) {
   const target = h('select', { class: 'btn', 'aria-label': t('接续目标') }, ...others.map((a) => h('option', { value: a }, AGENTS[a])));
   const canLaunch = d.status === 'active';
   const resume = () => launch(m, false);
-  // OpenCode 与 Gemini 的 fork 方式和其他三家不同，悬停提示里说明差异。
-  const forkHint = {
-    opencode: t('基于这个会话开一个新会话，原会话不变。OpenCode 用精简界面 mini 打开'),
-    gemini: t('基于这个会话开一个新会话，原会话不变。Gemini 没有 fork 命令：导入会话文件生成新会话，只带你和模型的文字消息，不带工具调用和结果'),
-  }[m.agent] ?? t('基于这个会话开一个新会话，原会话不变');
+  // fork 方式与其他几家不同的 agent(见登记表的 fork_note)，悬停提示里说明差异；
+  // 不能从命令行 fork 的 agent 按钮置灰，提示 fork_note 中的替代办法。
+  const spec = AGENT_SPECS[m.agent];
+  const forkNote = spec?.fork_note;
+  const forkHint = !spec?.forkable
+    ? forkNote
+    : forkNote
+      ? t('基于这个会话开一个新会话，原会话不变。{note}', { note: forkNote })
+      : t('基于这个会话开一个新会话，原会话不变');
 
   // 别名只存在本工具中，原始会话已不存在时也能改；按钮文字随有无别名在“起别名”“改别名”之间切换(见 showHead)。
   const aliasBtn = h('button', { class: 'btn', title: t('别名只保存在本工具中，不改动 agent 的会话'), onclick: () => editAlias() });
   const actions = h('div', { class: 'actions' },
-    h('button', { class: 'btn primary', disabled: !canLaunch, onclick: resume }, t('恢复会话')),
-    h('button', { class: 'btn', disabled: !canLaunch, title: forkHint, onclick: () => launch(m, false, true) }, t('Fork 会话')),
+    h('button', {
+      class: 'btn primary', disabled: !canLaunch, onclick: resume,
+      title: spec?.desktop_app ? t('{agent} 没有可用的命令行界面：在 {agent} 中打开会话的工作目录，再从任务列表中选择这个会话', { agent: AGENTS[m.agent] }) : null,
+    }, t('恢复会话')),
+    h('button', { class: 'btn', disabled: !canLaunch || !spec?.forkable, title: forkHint, onclick: () => launch(m, false, true) }, t('Fork 会话')),
     h('button', { class: 'btn', disabled: !canLaunch, title: ONE_SHOT_HINT, onclick: () => launch(m, true) }, t('复制命令')),
     aliasBtn,
     h('span', { class: 'sep', 'aria-hidden': 'true' }),
@@ -611,7 +626,7 @@ function renderDetail(pane, d, terms) {
     target,
     h('button', { class: 'btn', onclick: () => handoff(m, target.value) }, t('交给其他 agent 继续')),
     h('button', {
-      class: 'btn danger push', disabled: !d.deletable, title: d.deletable ? null : t('OpenCode 会话请在 OpenCode 中删除'),
+      class: 'btn danger push', disabled: !d.deletable, title: d.deletable ? null : t('{agent} 会话请在 {agent} 中删除', { agent: AGENTS[m.agent] }),
       onclick: () => trashSession(m, d.fingerprint, d.status === 'missing'),
     }, t('移入回收区')),
   );
@@ -630,6 +645,8 @@ function renderDetail(pane, d, terms) {
         h('span', { text: t('最后更新 {time}', { time: fmtTime(m.updated_at) }) }),
         h('span', { text: t('{n} 条记录', { n: m.message_count }) }),
         m.cwd ? h('span', { class: 'path mono', text: m.cwd }) : null,
+        h('span', { class: 'sid-full mono', text: m.native_id }),
+        h('button', { class: 'link-btn', type: 'button', onclick: () => copySessionId(m.native_id) }, t('复制会话 ID')),
       ),
     ].filter(Boolean));
     aliasBtn.textContent = d.alias ? t('改别名') : t('起别名');
@@ -682,7 +699,7 @@ function renderDetail(pane, d, terms) {
     d.status === 'missing' ? h('p', { class: 'notice', text: t('原始会话已不存在，无法恢复。下方是已索引的对话正文。') }) : null,
     d.load_error ? h('p', { class: 'notice', text: t('{error}。下方是已索引的对话正文。', { error: d.load_error }) }) : null,
     actions,
-    d.deletable ? null : h('p', { class: 'hint', text: t('OpenCode 会话请在 OpenCode 中删除。') }),
+    d.deletable ? null : h('p', { class: 'hint', text: t('{agent} 会话请在 {agent} 中删除。', { agent: AGENTS[m.agent] }) }),
     h('details', { class: 'more-info' },
       h('summary', { text: t('更多信息') }),
       h('dl', { class: 'facts' },
@@ -706,7 +723,10 @@ async function launch(m, dryRun, fork = false) {
       await copyText(r.command);
       toast(t('命令已复制。{hint}。', { hint: ONE_SHOT_HINT }));
     } else if (r.launched) {
-      toast(fork ? t('已在终端中 fork 会话') : t('已在终端中恢复会话'));
+      // 用桌面版打开的 agent(登记表的 desktop_app)只能打开会话的工作目录，需要在它的任务列表中选择会话。
+      toast(fork ? t('已在终端中 fork 会话')
+        : AGENT_SPECS[m.agent].desktop_app ? t('已在 {agent} 中打开工作目录，请在任务列表中选择这个会话', { agent: AGENTS[m.agent] })
+        : t('已在终端中恢复会话'));
     } else {
       await copyText(r.command).catch(() => {});
       toast(t('{error}\n命令已复制，可在终端中粘贴执行。', { error: r.error }), true);
@@ -717,14 +737,19 @@ async function launch(m, dryRun, fork = false) {
 }
 
 async function handoff(m, target) {
+  // 用桌面版打开的 agent(登记表的 desktop_app)只打开原工作目录，交接提示复制到剪贴板，新建任务后粘贴。
+  const desktop = AGENT_SPECS[target].desktop_app;
   const ok = await confirmDialog(t('交给其他 agent 继续'), [
-    t('将把这个会话的对话记录写成交接文件，并在原工作目录启动 {agent}，让它先读取交接文件再继续。', { agent: AGENTS[target] }),
+    desktop
+      ? t('将把这个会话的对话记录写成交接文件，在 {agent} 中打开原工作目录，并把交接提示复制到剪贴板；在 {agent} 中新建任务后粘贴并发送，它会先读取交接文件再继续。', { agent: AGENTS[target] })
+      : t('将把这个会话的对话记录写成交接文件，并在原工作目录启动 {agent}，让它先读取交接文件再继续。', { agent: AGENTS[target] }),
     t('交接文件在工作目录之外，目标 agent 读取时如需授权，请在 agent 中确认。'),
   ], t('启动 {agent}', { agent: AGENTS[target] }));
   if (!ok) return;
   try {
     const r = await api(`/api/sessions/${m.agent}/${encodeURIComponent(m.native_id)}/handoff`, { method: 'POST', body: { target } });
-    if (r.launched) toast(t('已启动 {agent}，交接文件：{file}', { agent: AGENTS[target], file: r.handoff_file }));
+    if (r.launched && desktop) toast(t('已在 {agent} 中打开工作目录，交接提示已复制到剪贴板，新建任务后粘贴并发送。交接文件：{file}', { agent: AGENTS[target], file: r.handoff_file }));
+    else if (r.launched) toast(t('已启动 {agent}，交接文件：{file}', { agent: AGENTS[target], file: r.handoff_file }));
     else {
       await copyText(r.command).catch(() => {});
       toast(t('{error}\n命令已复制，可在终端中粘贴执行。', { error: r.error }), true);
@@ -1091,7 +1116,7 @@ async function sourcesPage(main) {
         h('div', { class: 'name' }, agentIcon(s.agent), s.name, s.deletable ? null : h('span', { class: 'badge', text: t('不支持删除') })),
         h('div', { class: 'sub' }, h('span', { class: 'mono', text: s.home }), ' ', count),
         h('div', { class: 'sub', text: s.last_sync_at ? t('最近同步：{time}', { time: fmtTime(s.last_sync_at) }) : t('尚未同步') }),
-        s.launch_error ? h('div', { class: 'error', text: t('{error}，恢复会话前请在“设置”中修改启动命令', { error: s.launch_error }) }) : null,
+        s.launch_error && !AGENT_SPECS[s.agent].desktop_app ? h('div', { class: 'error', text: t('{error}，恢复会话前请在“设置”中修改启动命令', { error: s.launch_error }) }) : null,
         s.last_error ? h('div', { class: 'error', text: s.last_error }) : null,
       ),
       h('div', { class: 'btns' }, btns),
@@ -1108,7 +1133,7 @@ async function sourcesPage(main) {
 // ---- 清理页 ----
 
 async function cleanupPage(main) {
-  const deletable = Object.keys(AGENTS).filter((a) => a !== 'opencode');
+  const deletable = Object.values(AGENT_SPECS).filter((a) => a.deletable).map((a) => a.id);
   // 两级删除：默认清理 agent 中的原始会话(本工具保留文字记录)；另一级只清理原始会话已不存在、只在本工具中保留的记录。
   const scopeAgent = h('input', { type: 'radio', name: 'cleanup-scope', checked: true });
   const scopeIndex = h('input', { type: 'radio', name: 'cleanup-scope' });
@@ -1237,7 +1262,7 @@ async function cleanupPage(main) {
 
   main.replaceChildren(h('div', { class: 'page' },
     h('h1', { text: t('清理') }),
-    h('p', { class: 'lead', text: t('按条件找出要清理的会话，确认后移入回收区，可以在回收区还原或彻底删除。删除分两级：先从 agent 中删除原始会话，本工具仍保留对话文字；不再需要时，再删除本工具中保留的记录。OpenCode 会话请在 OpenCode 中删除。') }),
+    h('p', { class: 'lead', text: t('按条件找出要清理的会话，确认后移入回收区，可以在回收区还原或彻底删除。删除分两级：先从 agent 中删除原始会话，本工具仍保留对话文字；不再需要时，再删除本工具中保留的记录。') + t('{names} 的会话请在各自的应用中删除。', { names: Object.values(AGENT_SPECS).filter((a) => !a.deletable).map((a) => a.name).join(t('、')) }) }),
     form,
     results,
   ));
@@ -1416,7 +1441,8 @@ async function settingsPage(main) {
       h('li', { text: t('命令不经过 shell 执行，环境变量赋值、$HOME 等写法不会生效，需要时请写成启动脚本。') }),
       h('li', { text: t('命令名按服务启动时的 PATH 查找，保存后立即生效。') }),
     ),
-    h('div', { class: 'rows' }, ...s.agents.map(launchRow)),
+    // 用桌面版打开的 agent 不用启动命令，不列出。
+    h('div', { class: 'rows' }, ...s.agents.filter((a) => !AGENT_SPECS[a.agent].desktop_app).map(launchRow)),
     h('h2', { text: t('配置文件') }),
     h('p', { class: 'lead', text: t('以下配置只能在配置文件中修改，修改后重启服务生效。命令行程序在未设置启动命令时使用，Codex 删除会话时也会用它。当前端口：{port}。', { port: s.port }) }),
     h('table', { class: 'plain' },
@@ -1507,7 +1533,7 @@ const API_GROUPS = [
     },
     {
       method: 'POST', path: '/api/sessions/{agent}/{id}/launch', token: true,
-      desc: t('在默认终端中恢复会话。请求体 `{ "dry_run": false }` 可省略；dry_run 为 `true` 时只生成命令，不打开终端。请求体可以带 `"fork": true`：基于这个会话开一个新会话，原会话不变。Claude Code、Grok Build 用 `--fork-session`，Codex 用 `codex fork`，OpenCode 用精简界面 `mini --fork`，Gemini CLI 没有 fork 命令，改为导入会话文件，只带文字消息。返回 `{ launched, command, error }`：launched 为 `false` 时 error 说明终端没能打开的原因，command 可以复制到终端执行，只能使用一次。会话在回收区中、原始会话已不存在、没有记录工作目录或工作目录已不存在、找不到启动命令、Gemini 的自动清理没有关闭时返回 409，error 说明原因。'),
+      desc: t('在默认终端中恢复会话。请求体 `{ "dry_run": false }` 可省略；dry_run 为 `true` 时只生成命令，不打开终端。请求体可以带 `"fork": true`：基于这个会话开一个新会话，原会话不变。Claude Code、Grok Build 用 `--fork-session`，Codex 用 `codex fork`，OpenCode 用精简界面 `mini --fork`，Gemini CLI 没有 fork 命令，改为导入会话文件，只带文字消息；ZCode、Antigravity 不能从命令行 fork，返回 409。ZCode 恢复时在桌面版中打开会话的工作目录，不打开终端。返回 `{ launched, command, error }`：launched 为 `false` 时 error 说明终端没能打开的原因，command 可以复制到终端执行，只能使用一次。会话在回收区中、原始会话已不存在、没有记录工作目录或工作目录已不存在、找不到启动命令、Gemini 的自动清理没有关闭时返回 409，error 说明原因。'),
     },
     {
       method: 'GET', path: '/api/sessions/{agent}/{id}/export',
@@ -1515,7 +1541,7 @@ const API_GROUPS = [
     },
     {
       method: 'POST', path: '/api/sessions/{agent}/{id}/handoff', token: true,
-      desc: t('把会话接续到另一个 agent：写入交接文件，并在终端中启动目标 agent。请求体 `{ "target": "codex", "dry_run": false }`，返回值与恢复会话相同，另有 `handoff_file`(交接文件路径)。'),
+      desc: t('把会话接续到另一个 agent：写入交接文件，并在终端中启动目标 agent。请求体 `{ "target": "codex", "dry_run": false }`，返回值与恢复会话相同，另有 `handoff_file`(交接文件路径)。目标用桌面版打开时(`/api/agents` 中 desktop_app 为 true，目前是 ZCode)，在桌面版中打开原工作目录，交接提示复制到剪贴板，不打开终端。'),
     },
     {
       method: 'PUT', path: '/api/sessions/{agent}/{id}/alias', token: true,
@@ -1523,11 +1549,12 @@ const API_GROUPS = [
     },
     {
       method: 'POST', path: '/api/sessions/{agent}/{id}/trash', token: true,
-      desc: t('把会话移入回收区。请求体 `{ "fingerprint": "…" }`，取详情中的 fingerprint；会话在此之后有更新时返回 409。返回 `{ entry }`(回收区条目 ID)。OpenCode 会话不支持。'),
+      desc: t('把会话移入回收区。请求体 `{ "fingerprint": "…" }`，取详情中的 fingerprint；会话在此之后有更新时返回 409。返回 `{ entry }`(回收区条目 ID)。`/api/agents` 中 deletable 为 false 的 agent(目前是 OpenCode、ZCode、Antigravity)不支持。'),
     },
   ]],
   [t('数据源与同步'), [
-    { method: 'GET', path: '/api/sources', desc: t('五家 agent 的检测结果，以及是否已导入、会话数、上次同步时间和错误。') },
+    { method: 'GET', path: '/api/agents', desc: t('支持的 agent，顺序即页面展示顺序。每项 `{ id, name, icon, icon_dark, deletable, forkable, desktop_app, fork_note }`：id 是接口中使用的标识；icon、icon_dark 是 `/assets/icons/<名>.svg` 的图标名(深色版可能为 `null`)；deletable 表示能否在本工具中删除；forkable 表示能否从命令行 fork；desktop_app 表示它没有可用的命令行界面，恢复和接续都在它的桌面版中打开会话的工作目录(接续时交接提示复制到剪贴板)，不打开终端；fork_note 说明这家 fork 方式与其他几家的不同或不能 fork 时的替代办法，没有时为 `null`。') },
+    { method: 'GET', path: '/api/sources', desc: t('各 agent 的检测结果，以及是否已导入、会话数、上次同步时间和错误。') },
     { method: 'POST', path: '/api/sources/{agent}/import', token: true, desc: t('导入一个 agent 并开始同步。') },
     { method: 'POST', path: '/api/sync', token: true, desc: t('立即同步。请求体 `{ "agent": "claude" }` 只同步这一个，省略时同步全部已导入的 agent；加上 `"wait": true` 时等这次同步完成再返回，适合刷新后马上重新搜索。返回同步进度，结构同下。') },
     { method: 'GET', path: '/api/sync/status', desc: t('同步进度 `{ running, current, done, total, last }`，last 为各 agent 最近一次同步的结果。') },
@@ -1566,7 +1593,7 @@ function alfredFilter(base) {
   return [
     "ObjC.import('Foundation');",
     `const BASE = '${base}';`,
-    "const AGENTS = { claude: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', grok: 'Grok Build', gemini: 'Gemini CLI' };",
+    `const AGENTS = ${JSON.stringify(AGENTS)};`,
     '',
     'function run(argv) {',
     "  const q = (argv[0] || '').trim();",
@@ -1663,7 +1690,9 @@ function apiPage(main) {
       note(t('POST、PUT、DELETE 请求要带请求头 `X-Agent-Session-Index-Token`。令牌每次启动服务都会变，写在首页的 `<meta name="agent-session-index-token" content="…">` 中：先请求首页取出令牌再调用；返回 403 说明服务重启过，重新取一次令牌即可。')),
       note(t('请求头 Host 只能是 `127.0.0.1:{port}` 或 `localhost:{port}`。浏览器以外的程序不要带 Origin 请求头，带了就必须是本服务的地址。', { port })),
       note(t('请求体和响应都是 JSON(导出除外)。出错时返回 `{ "error": "说明" }`：400 参数不对，403 令牌或来源不对，404 会话或 agent 不存在，409 当前状态不允许(例如原始会话已不存在)，500 内部错误。')),
-      note(t('会话由 agent 和 native_id 确定，agent 取值为 `claude`、`codex`、`opencode`、`grok`、`gemini`；native_id 放进路径时要做 URL 编码。时间都是毫秒时间戳。')),
+      note(t('会话由 agent 和 native_id 确定，agent 取值为 {ids}；native_id 放进路径时要做 URL 编码。时间都是毫秒时间戳。', {
+        ids: Object.keys(AGENTS).map((id) => `\`${id}\``).join(t('、')),
+      })),
       note(t('在网页中打开某个会话：`{base}/#/sessions?q={keyword}&s=agent/native_id`，q 可省略；带上 q 时会高亮关键词并停在第一处命中。', { base, keyword: t('关键词') })),
     ),
 

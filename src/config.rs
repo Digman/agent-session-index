@@ -90,15 +90,8 @@ impl Default for Config {
 
 /// 各 agent 的默认数据目录与命令名。
 fn default_agent_config(agent: Agent) -> AgentConfig {
-    let home = home_dir();
-    let (dir, bin) = match agent {
-        Agent::Claude => (home.join(".claude"), "claude"),
-        Agent::Codex => (home.join(".codex"), "codex"),
-        Agent::OpenCode => (home.join(".local/share/opencode"), "opencode"),
-        Agent::Grok => (home.join(".grok"), "grok"),
-        Agent::Gemini => (home.join(".gemini"), "gemini"),
-    };
-    AgentConfig { home: dir, bin: bin.to_string(), launch: String::new() }
+    let spec = agent.spec();
+    AgentConfig { home: home_dir().join(spec.default_home), bin: spec.default_bin.to_string(), launch: String::new() }
 }
 
 impl Config {
@@ -127,7 +120,7 @@ impl Config {
         std::fs::write(path, text).with_context(|| crate::t!("写入配置文件失败：{}", "Failed to write config file: {}", path.display()))
     }
 
-    /// 取某个 agent 的配置；`load` 与 `default` 保证五家都存在。
+    /// 取某个 agent 的配置；`load` 与 `default` 保证每个 agent 都存在。
     pub fn agent(&self, agent: Agent) -> &AgentConfig {
         &self.agents[&agent]
     }
@@ -199,7 +192,7 @@ mod tests {
         let cfg = Config::load(&dir.path().join("none.toml")).unwrap();
         assert_eq!(cfg.port, 7788);
         assert_eq!(cfg.terminal, Terminal::Terminal);
-        assert_eq!(cfg.agents.len(), 5);
+        assert_eq!(cfg.agents.len(), Agent::ALL.len());
         assert_eq!(cfg.agent(Agent::Claude).home, home_dir().join(".claude"));
         assert_eq!(cfg.agent(Agent::OpenCode).home, home_dir().join(".local/share/opencode"));
         assert_eq!(cfg.agent(Agent::Gemini).bin, "gemini");
@@ -271,5 +264,6 @@ mod tests {
         assert_eq!(cfg.agent(Agent::Claude).bin, "/opt/claude");
         assert_eq!(cfg.agent(Agent::Claude).launch, "", "旧配置文件没有 launch 字段时视为未设置");
         assert_eq!(cfg.agent(Agent::Codex).home, home_dir().join(".codex"));
+        assert_eq!(cfg.agent(Agent::ZCode).home, home_dir().join(".zcode"));
     }
 }

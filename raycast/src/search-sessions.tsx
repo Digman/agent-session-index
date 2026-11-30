@@ -18,15 +18,17 @@ import { ReactNode, useRef, useState } from "react";
 import {
   AGENT_NAMES,
   AgentId,
+  AgentInfo,
   SearchItem,
   SessionMeta,
   describeError,
+  fetchAgents,
   fetchHome,
   launchSession,
   normalizeServiceUrl,
   searchSessions,
   setAlias,
-  shortPath,
+  snippetMarkdown,
   syncSources,
   webUrl,
 } from "./api";
@@ -52,18 +54,23 @@ function fmtTime(ms: number | null): string {
   return `${d.getFullYear()}年${pad(d.getMonth() + 1)}月${pad(d.getDate())}日(周${WEEKDAYS[d.getDay()]}) ${hm}`;
 }
 
-/** fork 成功后的提示；OpenCode 与 Gemini 的 fork 方式和其他三家不同，提示里说明差异。 */
-function forkDone(agent: AgentId): string {
-  if (agent === "opencode") return t("已在终端中 fork OpenCode 会话，用精简界面 mini 打开");
-  if (agent === "gemini") return t("已在终端中 fork Gemini CLI 会话，只带文字消息");
-  return t("已在终端中 fork {agent} 会话", { agent: AGENT_NAMES[agent] });
+/** agent 的名称与 fork 说明：优先用服务登记表，取不到时用内置名称，再不行用标识本身。 */
+function agentInfo(agents: Record<AgentId, AgentInfo>, id: AgentId): AgentInfo {
+  return agents[id] ?? { id, name: AGENT_NAMES[id] ?? id, forkable: true, desktop_app: false, fork_note: null };
+}
+
+/** fork 成功后的提示；fork 方式与其他几家不同的 agent 附上登记表中的说明。 */
+function forkDone(agent: AgentInfo): string {
+  return agent.fork_note
+    ? t("已在终端中 fork {agent} 会话。{note}", { agent: agent.name, note: agent.fork_note })
+    : t("已在终端中 fork {agent} 会话", { agent: agent.name });
 }
 
 /**
  * 在终端中恢复会话；fork 为 true 时改为基于原会话开一个新会话，原会话不变。
  * 没能打开终端时把命令复制到剪贴板，提示到终端里粘贴执行。
  */
-async function launch(base: string, m: SessionMeta, fork: boolean) {
+async function launch(base: string, m: SessionMeta, agent: AgentInfo, fork: boolean) {
   const toast = await showToast({
     style: Toast.Style.Animated,
     title: fork ? t("正在 fork 会话…") : t("正在恢复会话…"),
@@ -71,7 +78,11 @@ async function launch(base: string, m: SessionMeta, fork: boolean) {
   try {
     const r = await launchSession(base, m.agent, m.native_id, false, fork);
     if (r.launched) {
-      await showHUD(fork ? forkDone(m.agent) : t("已在终端中恢复 {agent} 会话", { agent: AGENT_NAMES[m.agent] }));
+      // 用桌面版打开的 agent 只能打开会话的工作目录，需要在它的任务列表中选择会话。
+      const resumed = agent.desktop_app
+        ? t("已在 {agent} 中打开工作目录，请在任务列表中选择这个会话", { agent: agent.name })
+        : t("已在终端中恢复 {agent} 会话", { agent: agent.name });
+      await showHUD(fork ? forkDone(agent) : resumed);
       return;
     }
     await Clipboard.copy(r.command);
@@ -156,12 +167,14 @@ function SessionItem({
   query,
   refresh,
   onAliasSaved,
+  agent,
 }: {
   item: SearchItem;
   base: string;
   query: string;
   refresh: ReactNode;
   onAliasSaved: () => void;
+  agent: AgentInfo;
 }) {
   const m = item.meta;
   const missing = item.status === "missing";
@@ -172,30 +185,49 @@ function SessionItem({
       shortcut={{ modifiers: ["cmd"], key: "o" }}
     />
   );
+  const Meta = List.Item.Detail.Metadata;
+  const title = item.alias || m.title || t("未命名会话");
+  // 资源目录里的 agent-*@dark.png 会在暗色主题下自动替换。
+  const icon = m.agent in AGENT_NAMES ? { source: `agent-${m.agent}.png` } : Icon.Terminal;
+  // 显示详情时列表行只放图标和标题(Raycast 建议此时不放附加信息)，其余信息都在右侧详情中。
+  const detail = (
+    <List.Item.Detail
+      markdown={`### ${snippetMarkdown({ text: title, highlights: [] })}\n\n${snippetMarkdown(item.snippet)}`}
+      metadata={
+        <Meta>
+          <Meta.Label title="Agent" text={agent.name} icon={icon} />
+          {item.alias ? <Meta.Label title={t("原标题")} text={m.title || "-"} /> : null}
+          {missing ? (
+            <Meta.TagList title={t("状态")}>
+              <Meta.TagList.Item text={t("原始会话已不存在")} color={Color.Orange} />
+            </Meta.TagList>
+          ) : null}
+          <Meta.Label title={t("工作目录")} text={m.cwd ?? "-"} />
+          <Meta.Label title={t("最后更新")} text={fmtTime(m.updated_at)} />
+          <Meta.Label title={t("记录数")} text={t("{n} 条记录", { n: m.message_count })} />
+          <Meta.Label title={t("会话 ID")} text={m.native_id} />
+        </Meta>
+      }
+    />
+  );
   return (
     <List.Item
-      // 资源目录里的 agent-*@dark.png 会在暗色主题下自动替换。
-      icon={{ source: `agent-${m.agent}.png` }}
-      title={item.alias || m.title || t("未命名会话")}
-      subtitle={m.cwd ? shortPath(m.cwd) : undefined}
-      accessories={[
-        ...(missing ? [{ tag: { value: t("原始会话已不存在"), color: Color.Orange } }] : []),
-        { text: t("{n} 条记录", { n: m.message_count }) },
-        { text: fmtTime(m.updated_at), tooltip: t("最后更新：{time}", { time: fmtTime(m.updated_at) }) },
-      ]}
+      icon={icon}
+      title={title}
+      detail={detail}
       actions={
         <ActionPanel>
           {missing ? (
             view
           ) : (
-            <Action title={t("恢复会话")} icon={Icon.Terminal} onAction={() => launch(base, m, false)} />
+            <Action title={t("恢复会话")} icon={Icon.Terminal} onAction={() => launch(base, m, agent, false)} />
           )}
-          {missing ? null : (
+          {missing || !agent.forkable ? null : (
             <Action
               title={t("Fork 会话")}
               icon={Icon.Duplicate}
               shortcut={{ modifiers: ["cmd", "shift"], key: "f" }}
-              onAction={() => launch(base, m, true)}
+              onAction={() => launch(base, m, agent, true)}
             />
           )}
           <Action.Push
@@ -257,6 +289,8 @@ export default function Command() {
     badConfig = true;
   }
   const { data: fetchedLang } = usePromise(serviceLang, [base], { execute: !badConfig });
+  const { data: agentList } = usePromise(fetchAgents, [base], { execute: !badConfig });
+  const agents = Object.fromEntries((agentList ?? []).map((a) => [a.id, a]));
   const lang = badConfig ? systemLang() : fetchedLang;
   // 语言确定前不渲染文字，避免先中文后英文的闪动；t() 读模块级语言，所以在生成任何文字前设置。
   if (lang) setLang(lang);
@@ -292,6 +326,7 @@ export default function Command() {
     <List
       isLoading={isLoading}
       filtering={false}
+      isShowingDetail
       throttle
       onSearchTextChange={setQuery}
       searchBarPlaceholder={t("搜索标题或对话内容，多个关键词用空格分隔")}
@@ -330,6 +365,7 @@ export default function Command() {
                 query={q}
                 refresh={refresh}
                 onAliasSaved={revalidate}
+                agent={agentInfo(agents, item.meta.agent)}
               />
             ))}
           </List.Section>

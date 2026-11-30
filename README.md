@@ -4,11 +4,11 @@
 
 简体中文 | [English](README.en.md)
 
-在一个本机网页里搜索、查看和恢复 Claude Code、Codex、OpenCode、Grok Build、Gemini CLI 的会话。
+在一个本机网页里搜索、查看和恢复 Claude Code、Codex、OpenCode、Grok Build、Gemini CLI、ZCode、Antigravity CLI 的会话。
 
 单个程序，网页已打包在程序里；服务只监听 `127.0.0.1`，不会把数据发到网络上。只支持 macOS。
 
-![会话页：左侧是五家 agent 的会话列表，右侧是选中会话的完整对话](docs/screenshots/sessions-zh.png)
+![会话页：左侧是各 agent 的会话列表，右侧是选中会话的完整对话](docs/screenshots/sessions-zh.png)
 
 ## 功能
 
@@ -16,10 +16,10 @@
 - **搜索**：按关键词搜索标题和对话内容，支持中文，多个关键词用空格分隔；可按 agent、工作目录、最近天数筛选。结果按相关度排序，标题和你自己的提问命中排在前面，最近更新的会话适当靠前；也可以改为按最后更新排序。
 - **查看**：完整的对话记录，可以只看用户、助手或工具调用；关键词高亮，并能在命中之间跳转。可以给会话起别名，别名只保存在本工具中，搜索时按标题计。
 - **恢复**：在 Terminal、iTerm2、Ghostty 或 cmux 中恢复会话，也可以只复制恢复命令。“设置”页只能选已安装的终端，第一次运行时自动选中一个已安装的。
-- **Fork**：基于一个会话开一个新会话继续，原会话不变。Claude Code、Codex、Grok Build 用各自的 fork 命令；OpenCode 用精简界面 `mini` 打开；Gemini CLI 没有 fork 命令，改为导入会话文件，只带文字消息。
-- **接续**：把一个会话交给另一个 agent 继续。
+- **Fork**：基于一个会话开一个新会话继续，原会话不变。Claude Code、Codex、Grok Build 用各自的 fork 命令；OpenCode 用精简界面 `mini` 打开；Gemini CLI 没有 fork 命令，改为导入会话文件，只带文字消息；ZCode、Antigravity 不能从命令行 fork，可以恢复会话后在会话中输入 `/fork`。
+- **接续**：把一个会话交给另一个 agent 继续。接续到 ZCode 时，在 ZCode 桌面版中打开原工作目录，交接提示复制到剪贴板，新建任务后粘贴发送。
 - **导出**：Markdown 或 JSON。
-- **清理与回收区**：按条件把会话批量移入回收区，可以还原，也可以彻底删除。删除分两级：先从 agent 中删除原始会话，本工具仍保留对话文字，可以搜索和查看；不再需要时，再删除本工具中保留的记录。OpenCode 会话暂不支持删除。
+- **清理与回收区**：按条件把会话批量移入回收区，可以还原，也可以彻底删除。删除分两级：先从 agent 中删除原始会话，本工具仍保留对话文字，可以搜索和查看；不再需要时，再删除本工具中保留的记录。OpenCode、ZCode、Antigravity 的会话暂不支持删除。
 - **同步**：服务启动时和定时同步(默认每 10 分钟)，可以在“设置”页修改。同步只读取本机文件，不调用 AI，也不消耗 token。
 - **界面**：中文和英文界面，浅色和深色外观，都可以在“设置”页选择，默认跟随系统。
 - **接入其他工具**：Raycast、Alfred 和脚本可以通过本机接口搜索、恢复会话，接口说明和可复制的示例见网页中的“接口”页。
@@ -60,6 +60,26 @@ cargo build --release
 界面语言默认跟随 macOS 的首选语言：中文时显示中文，其他语言显示英文，可以在“设置 > 语言”中修改。
 
 关于 Gemini CLI：Gemini CLI 每次启动都会按保留期自动清理旧会话。为避免恢复时删掉历史数据，只有你在 Gemini 的设置中把 `general.sessionRetention.enabled` 设为 `false` 后，本工具才会启动 Gemini 恢复会话；本工具不会替你修改 agent 的配置。
+
+关于 ZCode 与 Antigravity：
+- ZCode 桌面版与命令行共用同一批会话，本工具都能导入。ZCode 桌面版没有带终端界面，恢复会话时会在 ZCode 桌面版中打开会话的工作目录，不打开终端；桌面版不能直接定位到某个会话，请在左侧任务列表中选择。
+- Antigravity 只导入 Antigravity CLI(`agy`)的会话。本工具读的是 agy 自己维护的对话文字，只显示你的提问和 AI 的回复，没有工具调用，会话标为“仅预览”；还没有对话文字的会话不会出现。
+
+### 后台运行与升级
+
+双击运行时服务跑在一个终端窗口里，关掉窗口服务就停。装成后台服务后，登录时自动运行，不需要开着窗口。在程序所在的文件夹中执行时，命令写成 `./agent-session-index`：
+
+```sh
+agent-session-index service install     # 安装并立即启动；换了 PATH 后再执行一次即可更新
+agent-session-index service status      # 查看是否在运行
+agent-session-index service restart     # 重启
+agent-session-index service uninstall   # 卸载，配置与索引保留
+agent-session-index upgrade             # 从 GitHub 下载最新版本并替换，装了后台服务时自动重启
+```
+
+- 安装时程序会复制到 `~/.local/share/agent-session-index/bin/`，并记下当前终端的 PATH，后台服务才能找到 claude、codex 等命令；日志在 `~/.local/share/agent-session-index/service.log`。
+- 只有执行 `upgrade` 时才会访问 GitHub，其他时候不联网。`upgrade --force` 可以重装当前版本。
+- 默认终端选 cmux 时，后台服务一般也能直接在 cmux 中恢复会话；如果提示 cmux 拒绝连接，请在 cmux 设置 > Automation 中把 socket 控制模式改为 password，或改用其他终端。
 
 ## Raycast 扩展
 
@@ -110,4 +130,4 @@ cargo about generate --offline --locked -c script/about.toml -o third-party-lice
 
 ## 商标说明
 
-Claude Code、Codex、OpenCode、Grok Build、Gemini CLI 的名称与图标是各自所有者的商标。本项目是独立项目，与它们的开发方没有关联，也没有获得其认可；名称和图标只用来标识对应的 agent。
+Claude Code、Codex、OpenCode、Grok Build、Gemini CLI、ZCode、Antigravity 的名称与图标是各自所有者的商标。本项目是独立项目，与它们的开发方没有关联，也没有获得其认可；名称和图标只用来标识对应的 agent。

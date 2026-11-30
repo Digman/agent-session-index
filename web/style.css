@@ -198,8 +198,8 @@ input[type="checkbox"] { width: 15px; height: 15px; margin: 0; }
 .agent-icon { width: 16px; height: 16px; object-fit: contain; flex: none; vertical-align: -3px; }
 [data-theme="dark"] :is(.agent-icon.grok, .agent-icon.opencode) { background: #e7e9ec; border-radius: 2px; }
 /* Codex 两个版本都放进页面，按当前外观只显示一个 */
-.agent-icon.codex-dark, [data-theme="dark"] .agent-icon.codex-light { display: none; }
-[data-theme="dark"] .agent-icon.codex-dark { display: inline; }
+.agent-icon.icon-dark, [data-theme="dark"] .agent-icon.icon-light { display: none; }
+[data-theme="dark"] .agent-icon.icon-dark { display: inline; }
 .link-btn {
   border: 0; padding: 0; background: none; color: var(--accent); cursor: pointer;
   text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px;
@@ -253,7 +253,13 @@ main.fill .split { flex: 1; min-height: 0; }
 .result .title { font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .result .meta { display: flex; gap: 2px 10px; color: var(--muted); font-size: 12px; flex-wrap: wrap; align-items: center; font-variant-numeric: tabular-nums; margin-top: 2px; }
 .result .meta .agent, .detail-meta .agent { display: inline-flex; align-items: center; gap: 5px; }
-.result .meta .path { font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.result .meta .sid {
+  font-family: var(--mono); font-size: 12px; color: var(--muted); padding: 0 4px; border: 1px solid var(--line); border-radius: var(--radius-s);
+  background: none; cursor: copy;
+}
+.result .meta .sid:hover { color: var(--ink); border-color: var(--line-strong); }
+.detail-meta .sid-full { font-size: 12.5px; overflow-wrap: anywhere; }
+.result .meta .path { font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; flex: 1 1 0; min-width: 6em; }
 .result .snippet { color: var(--muted); font-size: 13px; margin-top: 3px; display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 /* 有搜索词时摘要是命中上下文，多给一行 */
 .results.has-query .snippet { -webkit-line-clamp: 2; }

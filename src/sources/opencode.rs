@@ -192,9 +192,13 @@ fn read_session(db: &Connection, table: &str, id: &str) -> Result<Option<Session
         .optional()?)
 }
 
-/// 工具调用块与结果块；`name` 为工具名，`state` 含 input、output/content、status。
+/// 工具调用块与结果块；`name` 为工具名，`state` 含 input、output/content、status。失败的调用
+/// 只在 `error` 中有错误正文，output、content 为空时用它。
 fn tool_blocks(name: &str, state: &Value) -> [Block; 2] {
-    let output = if state["output"].is_null() { content_text(&state["content"]) } else { content_text(&state["output"]) };
+    let mut output = if state["output"].is_null() { content_text(&state["content"]) } else { content_text(&state["output"]) };
+    if output.is_empty() {
+        output = content_text(&state["error"]);
+    }
     [
         Block::ToolCall { name: name.to_string(), input: state["input"].to_string() },
         Block::ToolResult { output, is_error: state["status"].as_str() == Some("error") },
@@ -238,6 +242,17 @@ fn v2_message(kind: &str, data: &Value, time: i64) -> Option<Message> {
 }
 
 /// 旧表 `message` + `part` 中某个会话的全部信息：`(记录 ID, 创建时间, 信息)`。
+/// 旧表(`part.data`)一个片段对应的块：文字、思考、工具调用与结果，其他类型(如 step-start)没有块。
+/// zcode 的片段格式与此相同，两家共用。
+pub(crate) fn v1_part_blocks(part: &Value) -> Vec<Block> {
+    match part["type"].as_str() {
+        Some("text") => non_empty(&part["text"]).map(|text| Block::Text { text }).into_iter().collect(),
+        Some("reasoning") => non_empty(&part["text"]).map(|text| Block::Thinking { text }).into_iter().collect(),
+        Some("tool") => tool_blocks(part["tool"].as_str().unwrap_or("tool"), &part["state"]).into(),
+        _ => Vec::new(),
+    }
+}
+
 fn read_v1_messages(db: &Connection, session_id: &str) -> Result<Vec<(String, i64, Message)>> {
     let mut stmt = db.prepare("SELECT id, time_created, data FROM message WHERE session_id = ?1")?;
     let rows = stmt.query_map([session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?;
@@ -257,13 +272,7 @@ fn read_v1_messages(db: &Connection, session_id: &str) -> Result<Vec<(String, i6
     for row in stmt.query_map([session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (mid, data) = row?;
         let (Some(&i), Ok(p)) = (index.get(&mid), serde_json::from_str::<Value>(&data)) else { continue };
-        let blocks = &mut messages[i].3;
-        match p["type"].as_str() {
-            Some("text") => blocks.extend(non_empty(&p["text"]).map(|text| Block::Text { text })),
-            Some("reasoning") => blocks.extend(non_empty(&p["text"]).map(|text| Block::Thinking { text })),
-            Some("tool") => blocks.extend(tool_blocks(p["tool"].as_str().unwrap_or("tool"), &p["state"])),
-            _ => {}
-        }
+        messages[i].3.extend(v1_part_blocks(&p));
     }
     Ok(messages
         .into_iter()

@@ -1,4 +1,4 @@
-//! 五家 agent 共用的统一数据模型。
+//! 各家 agent 共用的统一数据模型。
 
 use std::fmt;
 use std::path::PathBuf;
@@ -16,32 +16,24 @@ pub enum Agent {
     OpenCode,
     Grok,
     Gemini,
+    #[serde(rename = "zcode")]
+    ZCode,
+    Antigravity,
 }
 
 impl Agent {
     /// 全部 agent，顺序即页面展示顺序。
-    pub const ALL: [Agent; 5] = [Agent::Claude, Agent::Codex, Agent::OpenCode, Agent::Grok, Agent::Gemini];
+    pub const ALL: [Agent; 7] =
+        [Agent::Claude, Agent::Codex, Agent::OpenCode, Agent::Grok, Agent::Gemini, Agent::ZCode, Agent::Antigravity];
 
-    /// 接口与配置中使用的标识。
+    /// 接口与配置中使用的标识，取自登记表(`crate::agents`)。
     pub fn as_str(self) -> &'static str {
-        match self {
-            Agent::Claude => "claude",
-            Agent::Codex => "codex",
-            Agent::OpenCode => "opencode",
-            Agent::Grok => "grok",
-            Agent::Gemini => "gemini",
-        }
+        self.spec().id
     }
 
-    /// 面向用户的产品名称。
+    /// 面向用户的产品名称，取自登记表。
     pub fn display_name(self) -> &'static str {
-        match self {
-            Agent::Claude => "Claude Code",
-            Agent::Codex => "Codex",
-            Agent::OpenCode => "OpenCode",
-            Agent::Grok => "Grok Build",
-            Agent::Gemini => "Gemini CLI",
-        }
+        self.spec().name
     }
 }
 

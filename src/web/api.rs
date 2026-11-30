@@ -87,7 +87,7 @@ fn find_session(state: &AppState, agent: Agent, id: &str) -> Result<IndexedSessi
 
 /// 一期只有 OpenCode 不支持删除(方案 12.3)。
 fn deletable(agent: Agent) -> bool {
-    agent != Agent::OpenCode
+    agent.spec().deletable
 }
 
 /// 读取会话的完整对话：原始数据可读时实时解析，否则退回索引中的正文。
@@ -102,9 +102,33 @@ fn read_messages(state: &AppState, session: &IndexedSession) -> Result<(Vec<Mess
     }
 }
 
+// ---- agent 登记表 ----
+
+/// `GET /api/agents`：按页面展示顺序列出登记表中的 agent，供网页、Raycast 等客户端生成名单、图标与 fork 说明；
+/// `fork_note` 按服务当前语言返回，没有时为 null。
+pub async fn agents() -> Json<Value> {
+    Json(Value::Array(
+        crate::agents::AGENTS
+            .iter()
+            .map(|s| {
+                json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "icon": s.icon,
+                    "icon_dark": s.icon_dark,
+                    "deletable": s.deletable,
+                    "forkable": s.forkable,
+                    "desktop_app": s.desktop_url.is_some(),
+                    "fork_note": s.fork_note.map(|f| f()),
+                })
+            })
+            .collect(),
+    ))
+}
+
 // ---- 数据源与同步 ----
 
-/// `GET /api/sources`：五家数据源的检测结果、导入与同步状态；未导入的 agent 附带扫描到的会话数。
+/// `GET /api/sources`：各家数据源的检测结果、导入与同步状态；未导入的 agent 附带扫描到的会话数。
 pub async fn sources(State(state): State<AppState>) -> ApiResult<Value> {
     blocking(move || {
         let states = open_index(&state)?.agent_states()?;
@@ -326,9 +350,22 @@ pub struct LaunchBody {
 
 /// 构造 `agent` 的启动脚本：程序与固定参数取自启动命令，`args` 为会话参数，排在固定参数之后；
 /// Gemini 先做清理检查并经 `gemini-exec` 启动。
-fn build_launch(state: &AppState, agent: Agent, cwd: &Path, args: Vec<String>, title: &str) -> Result<PreparedLaunch, ApiError> {
+/// 生成启动脚本；登记表有 `desktop_url` 的 agent 改为用 `open` 打开桌面版链接(忽略 `args`)，
+/// `clipboard` 为启动前复制到剪贴板的文字(见 `LaunchPlan::clipboard`)。
+fn build_launch(
+    state: &AppState,
+    agent: Agent,
+    cwd: &Path,
+    args: Vec<String>,
+    title: &str,
+    clipboard: Option<String>,
+) -> Result<PreparedLaunch, ApiError> {
     if !cwd.is_dir() {
         return Err(conflict(t!("工作目录已不存在：{}", "Working directory no longer exists: {}", cwd.display())).into());
+    }
+    if let Some(url) = agent.spec().desktop_url {
+        let plan = LaunchPlan { cwd: cwd.to_path_buf(), program: "/usr/bin/open".into(), args: vec![url(cwd)], title: title.to_string(), clipboard };
+        return Ok(prepare(&plan, &state.0.paths.launch_dir())?);
     }
     let config = state.0.config.read().map_err(|_| anyhow!(tr("配置锁中毒", "Config lock poisoned")))?.clone();
     let path_env = std::env::var_os("PATH").unwrap_or_default();
@@ -341,7 +378,7 @@ fn build_launch(state: &AppState, agent: Agent, cwd: &Path, args: Vec<String>, t
         retention_disabled(&env, cwd).map_err(|b| conflict(b.message()))?;
         gemini_launch_plan(&env, &state.0.self_exe, &bin, cwd, &args, title)
     } else {
-        LaunchPlan { cwd: cwd.to_path_buf(), program: bin, args, title: title.to_string() }
+        LaunchPlan { cwd: cwd.to_path_buf(), program: bin, args, title: title.to_string(), clipboard }
     };
     Ok(prepare(&plan, &state.0.paths.launch_dir())?)
 }
@@ -361,8 +398,23 @@ fn open_terminal(state: &AppState, prepared: &PreparedLaunch, cwd: &Path, title:
     run_invocation(&program, &args).err().map(|e| e.to_string())
 }
 
-fn launch_response(state: &AppState, prepared: PreparedLaunch, cwd: &Path, title: &str, dry_run: bool, extra: Value) -> Json<Value> {
-    let error = if dry_run { None } else { open_terminal(state, &prepared, cwd, title) };
+/// 执行启动脚本并组装返回值。用桌面版打开的 agent(登记表 `desktop_url`)直接执行脚本，不打开终端。
+fn launch_response(
+    state: &AppState,
+    agent: Agent,
+    prepared: PreparedLaunch,
+    cwd: &Path,
+    title: &str,
+    dry_run: bool,
+    extra: Value,
+) -> Json<Value> {
+    let error = if dry_run {
+        None
+    } else if agent.spec().desktop_url.is_some() {
+        run_invocation(Path::new("/bin/sh"), &[prepared.script.to_string_lossy().into_owned()]).err().map(|e| e.to_string())
+    } else {
+        open_terminal(state, &prepared, cwd, title)
+    };
     let mut out = json!({ "launched": !dry_run && error.is_none(), "command": prepared.command, "error": error });
     if let (Some(o), Some(e)) = (out.as_object_mut(), extra.as_object()) {
         o.extend(e.clone());
@@ -396,8 +448,8 @@ pub async fn launch(
         }
         let cwd = session_cwd(&session)?;
         let args = if fork { src.fork_args(&session.meta)? } else { src.resume_args(&session.meta) };
-        let prepared = build_launch(&state, agent, &cwd, args, &session.meta.title)?;
-        Ok(launch_response(&state, prepared, &cwd, &session.meta.title, dry_run, json!({})))
+        let prepared = build_launch(&state, agent, &cwd, args, &session.meta.title, None)?;
+        Ok(launch_response(&state, agent, prepared, &cwd, &session.meta.title, dry_run, json!({})))
     })
     .await
 }
@@ -412,6 +464,7 @@ pub struct HandoffBody {
 }
 
 /// `POST /api/sessions/{agent}/{id}/handoff`：写入交接文件并以提示词启动目标 agent；
+/// 目标用桌面版打开时(登记表 `desktop_url`，如 ZCode)打开原工作目录，提示词由启动脚本复制到剪贴板。
 /// 目标未知时返回 400，会话在回收区或目标为未放行的 Gemini 时返回 409。
 pub async fn handoff(
     State(state): State<AppState>,
@@ -435,8 +488,9 @@ pub async fn handoff(
         let file = write_handoff(&handoff_dir, &session.meta, &messages, completeness)?;
         let prompt = handoff_prompt(agent, &file, completeness);
         let args = source(&state, target)?.new_session_args(&prompt, &handoff_dir);
-        let prepared = build_launch(&state, target, &cwd, args, &session.meta.title)?;
-        Ok(launch_response(&state, prepared, &cwd, &session.meta.title, body.dry_run, json!({ "handoff_file": file })))
+        let clipboard = target.spec().desktop_url.is_some().then_some(prompt);
+        let prepared = build_launch(&state, target, &cwd, args, &session.meta.title, clipboard)?;
+        Ok(launch_response(&state, target, prepared, &cwd, &session.meta.title, body.dry_run, json!({ "handoff_file": file })))
     })
     .await
 }
@@ -482,11 +536,22 @@ pub struct TrashBody {
     fingerprint: String,
 }
 
-fn reject_opencode(agent: Agent) -> Result<(), ApiError> {
-    if agent == Agent::OpenCode {
-        return Err(ApiError::new(StatusCode::CONFLICT, tr("OpenCode 会话请在 OpenCode 中删除(一期不支持在本工具中删除)", "Delete OpenCode sessions in OpenCode; deleting them here is not supported yet")));
+/// 不支持在本工具中删除的 agent(见登记表)返回 409。
+fn reject_undeletable(agent: Agent) -> Result<(), ApiError> {
+    if !deletable(agent) {
+        let name = agent.display_name();
+        let message = t!("{} 会话请在 {} 中删除(本工具不支持删除)", "Delete {} sessions in {}; deleting them here is not supported", name, name);
+        return Err(ApiError::new(StatusCode::CONFLICT, message));
     }
     Ok(())
+}
+
+/// 批量清理的条件或条目含不支持删除的 agent 时返回 400。
+fn reject_cleanup(agents: impl IntoIterator<Item = Agent>) -> Result<(), ApiError> {
+    match agents.into_iter().find(|a| !deletable(*a)) {
+        Some(a) => Err(ApiError::bad_request(t!("{} 会话不支持批量清理", "{} sessions cannot be cleaned up in bulk", a.display_name()))),
+        None => Ok(()),
+    }
 }
 
 /// `POST /api/sessions/{agent}/{id}/trash`：移入回收区；OpenCode、指纹不一致等冲突返回 409。
@@ -496,7 +561,7 @@ pub async fn trash(
     Json(body): Json<TrashBody>,
 ) -> ApiResult<Value> {
     let agent = parse_agent(&agent)?;
-    reject_opencode(agent)?;
+    reject_undeletable(agent)?;
     let worker = state.worker();
     blocking(move || {
         let entry = worker.run(move |ctx| trash::trash_session(ctx, agent, &id, &body.fingerprint))??;
@@ -507,9 +572,7 @@ pub async fn trash(
 
 /// `POST /api/cleanup/preview`：按条件预览可清理的会话(最多 1000 条)；条件含 OpenCode 时返回 400。
 pub async fn cleanup_preview(State(state): State<AppState>, Json(filter): Json<CleanupFilter>) -> ApiResult<Value> {
-    if filter.agents.contains(&Agent::OpenCode) {
-        return Err(ApiError::bad_request(tr("OpenCode 会话不支持批量清理", "OpenCode sessions cannot be cleaned up in bulk")));
-    }
+    reject_cleanup(filter.agents.iter().copied())?;
     blocking(move || {
         let (total, items) = open_index(&state)?.cleanup_candidates(&filter)?;
         let items: Vec<Value> =
@@ -545,9 +608,7 @@ struct CleanupResult {
 
 /// `POST /api/cleanup/apply`：逐条移入回收区并返回每条结果；含 OpenCode 时返回 400。
 pub async fn cleanup_apply(State(state): State<AppState>, Json(body): Json<CleanupApply>) -> ApiResult<Value> {
-    if body.items.iter().any(|i| i.agent == Agent::OpenCode) {
-        return Err(ApiError::bad_request(tr("OpenCode 会话不支持批量清理", "OpenCode sessions cannot be cleaned up in bulk")));
-    }
+    reject_cleanup(body.items.iter().map(|i| i.agent))?;
     let worker = state.worker();
     blocking(move || {
         let results = worker.run(move |ctx| {

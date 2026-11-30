@@ -25,7 +25,7 @@ struct App {
     router: Router,
 }
 
-/// 夹具配置：五家数据目录都指向 root 下的临时目录。
+/// 夹具配置：各家数据目录都指向 root 下的临时目录。
 fn fixture_config(root: &std::path::Path) -> Config {
     let mut config = Config::default();
     for agent in Agent::ALL {
@@ -39,7 +39,7 @@ fn fixture_config(root: &std::path::Path) -> Config {
     config
 }
 
-/// 五家数据目录都指向临时目录；Claude 写入一个会话样本，Gemini 写入一个会话样本。
+/// 各家数据目录都指向临时目录；Claude 写入一个会话样本，Gemini 写入一个会话样本。
 fn app() -> App {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -193,6 +193,73 @@ async fn import_then_search_finds_fixture() {
     assert_eq!(item["meta"]["native_id"], "c-111");
     assert_eq!(item["status"], "active");
     assert!(item["snippet"]["text"].as_str().unwrap().contains("回调"));
+}
+
+#[tokio::test]
+async fn agents_api_lists_registry_in_order() {
+    let a = app();
+    let (s, agents) = a.get("/api/agents").await;
+    assert_eq!(s, StatusCode::OK);
+    let list = agents.as_array().unwrap();
+    let ids: Vec<&str> = list.iter().map(|x| x["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["claude", "codex", "opencode", "grok", "gemini", "zcode", "antigravity"]);
+    let by_id = |id: &str| list.iter().find(|x| x["id"] == id).unwrap().clone();
+    assert_eq!(by_id("opencode")["deletable"], false);
+    assert_eq!(by_id("codex")["icon_dark"], "codex-dark");
+    assert_eq!(by_id("claude")["name"], "Claude Code");
+    assert!(by_id("claude")["fork_note"].is_null());
+    assert!(by_id("gemini")["fork_note"].as_str().unwrap().contains("导入会话文件"));
+    assert_eq!(by_id("claude")["forkable"], true);
+    assert_eq!(by_id("zcode")["forkable"], false);
+    assert_eq!(by_id("zcode")["desktop_app"], true);
+    assert_eq!(by_id("antigravity")["desktop_app"], false);
+}
+
+#[tokio::test]
+async fn handoff_to_zcode_opens_desktop_and_copies_prompt() {
+    let a = app();
+    a.import("claude").await;
+    let (s, r) = a.send("POST", "/api/sessions/claude/c-111/handoff", json!({"target": "zcode", "dry_run": true})).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let script = PathBuf::from(r["command"].as_str().unwrap().strip_prefix("/bin/sh ").unwrap());
+    let body = std::fs::read_to_string(&script).unwrap();
+    // 交接提示(含交接文件路径)先复制到剪贴板，再用桌面版链接打开原工作目录。
+    let url = agent_session_index::sources::zcode::workspace_url(&a.root.join("work"));
+    assert!(body.ends_with(&format!("| /usr/bin/pbcopy\nexec '/usr/bin/open' '{url}'\n")), "{body}");
+    assert!(body.contains(r["handoff_file"].as_str().unwrap()), "{body}");
+    let (s, r) = a.send("POST", "/api/sessions/claude/c-111/handoff", json!({"target": "codex", "dry_run": true})).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let body = std::fs::read_to_string(r["command"].as_str().unwrap().strip_prefix("/bin/sh ").unwrap()).unwrap();
+    assert!(!body.contains("pbcopy"), "{body}");
+}
+
+#[tokio::test]
+async fn launch_zcode_opens_desktop_workspace() {
+    let a = app();
+    let db = a.root.join("zcode/cli/db/db.sqlite");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL, title TEXT NOT NULL,
+           time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, time_archived INTEGER);
+         CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL,
+           time_updated INTEGER NOT NULL, data TEXT NOT NULL, sequence INTEGER NOT NULL);
+         CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+           time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL, sequence INTEGER NOT NULL);
+         INSERT INTO session VALUES ('sess_1', NULL, '{}', '标题', 1000, 2000, NULL);
+         INSERT INTO message VALUES ('m1', 'sess_1', 1000, 1000, '{{\"role\":\"user\"}}', 0);
+         INSERT INTO part VALUES ('p1', 'm1', 'sess_1', 1000, 1000, '{{\"type\":\"text\",\"text\":\"提问\"}}', 0);",
+        a.root.join("work").display()
+    ))
+    .unwrap();
+    drop(conn);
+    a.import("zcode").await;
+    let (s, r) = a.send("POST", "/api/sessions/zcode/sess_1/launch", json!({"dry_run": true})).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let body = std::fs::read_to_string(r["command"].as_str().unwrap().strip_prefix("/bin/sh ").unwrap()).unwrap();
+    let url = agent_session_index::sources::zcode::workspace_url(&a.root.join("work"));
+    assert!(body.ends_with(&format!("exec '/usr/bin/open' '{url}'\n")), "{body}");
+    assert!(!body.contains("pbcopy"), "{body}");
 }
 
 #[tokio::test]

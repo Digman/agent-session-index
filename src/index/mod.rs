@@ -31,7 +31,8 @@ const MIGRATION_3: &str = "ALTER TABLE sessions ADD COLUMN alias TEXT;";
 /// 适配器解析规则的版本。识别规则改变时加一：同步会重新解析版本更低、原始会话仍能扫描到的会话
 /// (包括之后从回收区还原的会话)；原始会话已不存在的会话无法重新解析，保持原样。
 /// 1：以用户身份写入的机器内容(压缩摘要、命令输出、skill 展开等)改记为系统消息。
-pub const PARSE_VERSION: i64 = 1;
+/// 2：失败的工具调用保留 `state.error` 中的错误正文(OpenCode、zcode)。
+pub const PARSE_VERSION: i64 = 2;
 
 const MIGRATION_1: &str = r#"
 CREATE TABLE sessions (
@@ -396,7 +397,7 @@ impl Index {
         Ok(())
     }
 
-    /// 五家 agent 的导入与同步状态。
+    /// 各家 agent 的导入与同步状态。
     pub fn agent_states(&self) -> Result<Vec<AgentState>> {
         let mut out = Vec::new();
         for agent in Agent::ALL {
@@ -594,7 +595,7 @@ pub(crate) mod tests {
         let (_dir, index) = temp_index();
         assert_eq!(index.schema_version().unwrap(), 3);
         assert!(index.imported_agents().unwrap().is_empty());
-        assert_eq!(index.agent_states().unwrap().len(), 5);
+        assert_eq!(index.agent_states().unwrap().len(), Agent::ALL.len());
     }
 
     #[test]

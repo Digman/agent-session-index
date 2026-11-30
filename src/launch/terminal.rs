@@ -136,8 +136,8 @@ pub fn terminal_invocation(
                 title.to_string(),
                 "/usr/bin/open".to_string(),
                 tr(
-                    "连不上 cmux：可能是 cmux 还没启动，也可能是 cmux 只允许在它里面启动的程序控制它(默认设置)。请打开 cmux 并在 cmux 中启动本服务，或在“设置”中改用其他终端",
-                    "Cannot reach cmux: it may not be running, or it only lets programs started inside cmux control it (the default). Open cmux and start this service inside cmux, or choose another terminal in Settings",
+                    "连不上 cmux：可能是 cmux 还没启动，也可能是 cmux 只允许在它里面启动的程序控制它(默认设置)。用后台服务运行时，请在 cmux 设置 > Automation 中把 socket 控制模式改为 password；也可以在“设置”中改用其他终端",
+                    "Cannot reach cmux: it may not be running, or it only lets programs started inside cmux control it (the default). When running as a background service, set the socket control mode to password in cmux Settings > Automation, or choose another terminal in Settings",
                 )
                 .to_string(),
             ],

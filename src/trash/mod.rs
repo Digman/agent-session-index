@@ -768,10 +768,8 @@ fn row(m: &Manifest) -> TrashEntryRow {
 }
 
 fn unsupported(agent: Agent) -> anyhow::Error {
-    match agent {
-        Agent::OpenCode => conflict(tr("OpenCode 会话请在 OpenCode 中删除(一期不支持在本工具中删除)", "Delete OpenCode sessions in OpenCode; deleting them here is not supported yet")),
-        other => conflict(t!("{} 会话暂不支持删除", "Deleting {} sessions is not supported yet", other.display_name())),
-    }
+    let name = agent.display_name();
+    conflict(t!("{} 会话请在 {} 中删除(本工具不支持删除)", "Delete {} sessions in {}; deleting them here is not supported", name, name))
 }
 
 /// 只读查询 Codex 线程的归档状态；线程不存在时返回 None。

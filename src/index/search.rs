@@ -426,7 +426,13 @@ impl Index {
     /// 按清理条件列出候选会话，返回 (总数, 最多 `CLEANUP_LIMIT` 条结果)。
     pub fn cleanup_candidates(&self, filter: &CleanupFilter) -> Result<(u64, Vec<super::IndexedSession>)> {
         let status = if filter.missing_only { super::STATUS_MISSING } else { super::STATUS_ACTIVE };
-        let mut conds = vec![format!("s.status = '{status}'"), format!("s.agent != '{}'", Agent::OpenCode.as_str())];
+        // 不支持在本工具中删除的 agent 不参与批量清理；标识来自登记表，是固定的字母，可以直接写进 SQL。
+        let undeletable: Vec<String> =
+            crate::agents::AGENTS.iter().filter(|s| !s.deletable).map(|s| format!("'{}'", s.id)).collect();
+        let mut conds = vec![format!("s.status = '{status}'")];
+        if !undeletable.is_empty() {
+            conds.push(format!("s.agent NOT IN ({})", undeletable.join(", ")));
+        }
         let mut params: Vec<Value> = Vec::new();
         if !filter.agents.is_empty() {
             conds.push(format!("s.agent IN ({})", placeholders(filter.agents.len())));
