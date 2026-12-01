@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use chrono::{Datelike, Local, TimeZone};
 
 use crate::i18n::{Lang, lang, tr};
-use crate::index::STATUS_MISSING;
+use crate::index::{STATUS_MISSING, STATUS_TRASHED};
 use crate::t;
 use crate::model::{Agent, Block, ContentLevel, Message, Role, SessionMeta};
 
@@ -24,9 +24,9 @@ pub enum Completeness {
 }
 
 impl Completeness {
-    /// 由内容级别与索引状态判定完整度。
+    /// 由内容级别与索引状态判定完整度；原始会话已不存在或在回收区中时，只有索引中的正文。
     pub fn of(meta: &SessionMeta, status: &str) -> Completeness {
-        match (meta.content_level, status == STATUS_MISSING) {
+        match (meta.content_level, status == STATUS_MISSING || status == STATUS_TRASHED) {
             (ContentLevel::Full, false) => Completeness::Full,
             (ContentLevel::Full, true) => Completeness::IndexedOnly,
             (ContentLevel::Preview, false) => Completeness::Preview,
@@ -40,12 +40,12 @@ impl Completeness {
             Completeness::Full => tr("对话正文完整，工具输出已截断", "The conversation text is complete; tool output is truncated"),
             Completeness::Preview => tr("源会话只保留了预览片段，内容不完整", "The source session only kept preview snippets, so the content is incomplete"),
             Completeness::IndexedOnly => tr(
-                "原始会话已不存在，只有已索引的对话正文，不含工具调用",
-                "The original session no longer exists; only the indexed conversation text is kept, without tool calls",
+                "原始会话已不存在或在回收区中，只有已索引的对话正文，不含工具调用",
+                "The original session no longer exists or is in the trash; only the indexed conversation text is kept, without tool calls",
             ),
             Completeness::PreviewAndMissing => tr(
-                "原始会话已不存在，且源会话只保留了预览片段，内容不完整",
-                "The original session no longer exists, and the source only kept preview snippets, so the content is incomplete",
+                "原始会话已不存在或在回收区中，且源会话只保留了预览片段，内容不完整",
+                "The original session no longer exists or is in the trash, and the source only kept preview snippets, so the content is incomplete",
             ),
         }
     }
@@ -56,7 +56,7 @@ impl Completeness {
             Completeness::Full => tr("完整", "Complete"),
             Completeness::Preview => tr("仅预览", "Preview only"),
             Completeness::IndexedOnly => tr("仅索引正文", "Indexed text only"),
-            Completeness::PreviewAndMissing => tr("仅预览且源已不存在", "Preview only, source gone"),
+            Completeness::PreviewAndMissing => tr("仅预览且只有索引正文", "Preview only, indexed text only"),
         }
     }
 }
@@ -121,8 +121,8 @@ pub fn render_markdown(meta: &SessionMeta, messages: &[Message], completeness: C
     out.push('\n');
     if matches!(completeness, Completeness::IndexedOnly | Completeness::PreviewAndMissing) {
         out.push_str(tr(
-            "> 原始会话已不存在，以下为已索引的对话正文，不含工具调用。\n\n",
-            "> The original session no longer exists. Below is the indexed conversation text, without tool calls.\n\n",
+            "> 原始会话已不存在或在回收区中，以下为已索引的对话正文，不含工具调用。\n\n",
+            "> The original session no longer exists or is in the trash. Below is the indexed conversation text, without tool calls.\n\n",
         ));
     }
     for msg in messages {
@@ -184,6 +184,49 @@ pub fn write_handoff(handoff_dir: &Path, meta: &SessionMeta, messages: &[Message
     Ok(path)
 }
 
+/// 批量导出时 zip 内的文件名：`<agent>-<会话 ID 前 8 个字母数字>-<标题>.<ext>`。标题去掉路径分隔符、
+/// Windows 不允许的字符与控制字符，最多 40 个字符；标题为空时省略这一段。
+pub fn export_file_name(agent: Agent, native_id: &str, title: &str, ext: &str) -> String {
+    let short: String = native_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+    let clean: String = title.chars().filter(|c| !c.is_control() && !"/\\:*?\"<>|".contains(*c)).collect();
+    let clean: String = clean.trim().chars().take(40).collect();
+    let clean = clean.trim();
+    if clean.is_empty() { format!("{}-{short}.{ext}", agent.as_str()) } else { format!("{}-{short}-{clean}.{ext}", agent.as_str()) }
+}
+
+/// 把 (文件名, 正文) 写成 deflate 压缩的 zip；文件名重复时在扩展名前加 `-2`、`-3`…。文件时间为当前本地时间。
+pub fn export_zip(files: &[(String, String)]) -> Result<Vec<u8>> {
+    use std::io::Write;
+    let now = Local::now().naive_local();
+    let time = zip::DateTime::from_date_and_time(
+        now.year() as u16,
+        now.month() as u8,
+        now.day() as u8,
+        chrono::Timelike::hour(&now) as u8,
+        chrono::Timelike::minute(&now) as u8,
+        chrono::Timelike::second(&now) as u8,
+    )
+    .unwrap_or_default();
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).last_modified_time(time);
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut used = std::collections::HashSet::new();
+    for (name, body) in files {
+        let mut unique = name.clone();
+        let (stem, ext) = name.rsplit_once('.').map_or((name.as_str(), None), |(s, e)| (s, Some(e)));
+        let mut n = 2;
+        while !used.insert(unique.clone()) {
+            unique = match ext {
+                Some(e) => format!("{stem}-{n}.{e}"),
+                None => format!("{stem}-{n}"),
+            };
+            n += 1;
+        }
+        writer.start_file(unique, options).context(tr("生成 zip 失败", "Failed to build the zip"))?;
+        writer.write_all(body.as_bytes()).context(tr("生成 zip 失败", "Failed to build the zip"))?;
+    }
+    Ok(writer.finish().context(tr("生成 zip 失败", "Failed to build the zip"))?.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,9 +264,12 @@ mod tests {
         let mut m = meta();
         assert_eq!(Completeness::of(&m, STATUS_ACTIVE), Completeness::Full);
         assert_eq!(Completeness::of(&m, STATUS_MISSING), Completeness::IndexedOnly);
+        assert_eq!(Completeness::of(&m, STATUS_TRASHED), Completeness::IndexedOnly);
         m.content_level = ContentLevel::Preview;
         assert_eq!(Completeness::of(&m, STATUS_ACTIVE), Completeness::Preview);
         assert_eq!(Completeness::of(&m, STATUS_MISSING), Completeness::PreviewAndMissing);
+        assert_eq!(Completeness::of(&m, STATUS_TRASHED), Completeness::PreviewAndMissing);
+        assert_eq!(Completeness::PreviewAndMissing.label(), "仅预览且只有索引正文");
     }
 
     #[test]
@@ -257,7 +303,7 @@ mod tests {
     #[test]
     fn missing_header_note() {
         let md = render_markdown(&meta(), &msgs(), Completeness::IndexedOnly, TOOL_LIMIT_BYTES);
-        assert!(md.contains("原始会话已不存在，以下为已索引的对话正文，不含工具调用"));
+        assert!(md.contains("原始会话已不存在或在回收区中，以下为已索引的对话正文，不含工具调用"));
     }
 
     #[test]
@@ -285,10 +331,10 @@ mod tests {
             "这是从 Codex 接续过来的会话记录，保存在 /data/handoff/a.md。对话正文完整，工具输出已截断。请先阅读该文件(较长时分段阅读)，了解之前的目标、进展和未完成事项，然后简要复述当前状态，等待我的下一步指示。"
         );
         assert!(handoff_prompt(Agent::Codex, p, Completeness::Preview).contains("源会话只保留了预览片段，内容不完整。"));
-        assert!(handoff_prompt(Agent::Codex, p, Completeness::IndexedOnly).contains("原始会话已不存在，只有已索引的对话正文，不含工具调用。"));
+        assert!(handoff_prompt(Agent::Codex, p, Completeness::IndexedOnly).contains("原始会话已不存在或在回收区中，只有已索引的对话正文，不含工具调用。"));
         assert!(
             handoff_prompt(Agent::Codex, p, Completeness::PreviewAndMissing)
-                .contains("原始会话已不存在，且源会话只保留了预览片段，内容不完整。")
+                .contains("原始会话已不存在或在回收区中，且源会话只保留了预览片段，内容不完整。")
         );
     }
 
@@ -301,5 +347,21 @@ mod tests {
         let name = path.file_name().unwrap().to_str().unwrap();
         assert!(name.starts_with("codex-019dbe72-") && name.ends_with(".md"), "{name}");
         assert!(std::fs::read_to_string(&path).unwrap().contains(&big));
+    }
+
+    #[test]
+    fn export_file_name_is_safe() {
+        assert_eq!(export_file_name(Agent::Claude, "c-111/abc", "修复: a/b\n😀", "md"), "claude-c111abc-修复 ab😀.md");
+        assert_eq!(export_file_name(Agent::Codex, "0199aa-bb", "", "json"), "codex-0199aabb.json");
+        let long = export_file_name(Agent::Claude, "x", &"长".repeat(60), "md");
+        assert_eq!(long.chars().filter(|c| *c == '长').count(), 40);
+    }
+
+    #[test]
+    fn export_zip_dedupes_names() {
+        let bytes = export_zip(&[("a.md".into(), "1".into()), ("a.md".into(), "2".into())]).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let names: Vec<String> = (0..zip.len()).map(|i| zip.by_index(i).unwrap().name().unwrap().to_string()).collect();
+        assert_eq!(names, ["a.md", "a-2.md"]);
     }
 }

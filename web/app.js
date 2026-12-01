@@ -152,6 +152,178 @@ function iconButton(label, icon, onclick) {
   return h('button', { class: `icon-btn i-${icon}`, type: 'button', 'aria-label': label, title: label, onclick });
 }
 
+/**
+ * 一组勾选框：维护已选的键、三态全选框和 Shift 范围勾选。onChange() 在勾选变化后调用。
+ * picked 可以包含当前没有列出的键(例如“选择全部符合条件的”)；全选框只作用于 setKeys 设定的当前列出的键。
+ * 返回 { picked, master, box(key, label), setKeys(keys), toggle(key, range), set(keys, on), clear() }。
+ */
+function checkGroup(onChange) {
+  const picked = new Set();
+  const boxes = new Map(); // 键 → 当前显示的勾选框
+  let keys = [];
+  let anchor = null; // 上次勾选的键，Shift 范围勾选从这里开始
+  const master = h('input', { type: 'checkbox', class: 'pick', 'aria-label': t('全选') });
+  const refresh = () => {
+    const n = keys.filter((k) => picked.has(k)).length;
+    master.checked = n > 0 && n === keys.length;
+    master.indeterminate = n > 0 && n < keys.length;
+    for (const [k, b] of boxes) b.checked = picked.has(k);
+  };
+  const set = (list, on) => {
+    list.forEach((k) => (on ? picked.add(k) : picked.delete(k)));
+    refresh();
+    onChange();
+  };
+  // range 为 true 且上次勾选的键仍在列表中时，把两者之间(含两端)都设为 on。
+  const apply = (key, on, range) => {
+    const a = keys.indexOf(anchor);
+    const b = keys.indexOf(key);
+    const list = range && a >= 0 && b >= 0 ? keys.slice(Math.min(a, b), Math.max(a, b) + 1) : [key];
+    anchor = key;
+    set(list, on);
+  };
+  const box = (key, label) => {
+    const el = h('input', { type: 'checkbox', class: 'pick', 'aria-label': label, checked: picked.has(key) });
+    // 只勾选，不触发所在行的点击(打开详情)。点击时勾选框已切换，按切换后的状态处理。
+    el.addEventListener('click', (e) => {
+      e.stopPropagation();
+      apply(key, el.checked, e.shiftKey);
+    });
+    boxes.set(key, el);
+    return el;
+  };
+  master.addEventListener('change', () => set(keys, master.checked));
+  return {
+    picked,
+    master,
+    box,
+    setKeys(list) {
+      keys = list;
+      for (const k of [...boxes.keys()]) if (!list.includes(k)) boxes.delete(k);
+      refresh();
+    },
+    toggle: (key, range = false) => apply(key, !picked.has(key), range),
+    set,
+    clear() {
+      picked.clear();
+      anchor = null;
+      refresh();
+      onChange();
+    },
+  };
+}
+
+// 批量操作分批发送的条数，每批完成后刷新进度。Codex 会话每个要调用一次 Codex 命令行(约 1 秒)，5 个一批约 5 秒刷新一次。
+const BATCH_CHUNK = 5;
+
+/**
+ * 分批执行批量操作：items 每 BATCH_CHUNK 个一批交给 send(chunk)，send 返回这一批每条的结果数组。
+ * 每批完成后调用 onProgress(已处理数)；shouldStop() 为真时在当前批完成后停止。
+ * 返回 { results, stopped, error }：请求出错时停止，error 为该错误，results 为出错前已完成的结果。
+ */
+async function runInChunks(items, send, onProgress, shouldStop) {
+  const results = [];
+  for (let i = 0; i < items.length; i += BATCH_CHUNK) {
+    if (shouldStop()) return { results, stopped: true, error: null };
+    try {
+      results.push(...(await send(items.slice(i, i + BATCH_CHUNK))));
+    } catch (e) {
+      return { results, stopped: true, error: e };
+    }
+    onProgress(results.length);
+  }
+  return { results, stopped: false, error: null };
+}
+
+/** 批量操作的进度：文字、进度条与“停止”按钮(在当前一批完成后停止)。返回 { el, update(done), stopped() }。 */
+function batchProgress(label, total) {
+  let stop = false;
+  const text = h('span', { class: 'batch-text' });
+  const meter = h('progress', { max: String(total), value: '0' });
+  const stopBtn = h('button', { class: 'btn sm', type: 'button' }, t('停止'));
+  stopBtn.addEventListener('click', () => {
+    stop = true;
+    stopBtn.disabled = true;
+    stopBtn.textContent = t('正在停止…');
+  });
+  const update = (done) => {
+    meter.value = done;
+    text.textContent = t('{label} {done}/{total}…', { label, done, total });
+  };
+  update(0);
+  return { el: h('div', { class: 'batch-progress', role: 'status' }, text, meter, stopBtn), update, stopped: () => stop };
+}
+
+/** 分批操作被停止或出错时附在结果提示后的说明；正常完成时为空。 */
+function interruptNote(run, total) {
+  if (run.error) return t('处理 {done} 个后出错，已停止：{error}', { done: run.results.length, error: run.error.message });
+  if (run.stopped) return t('已停止，还有 {n} 个没有处理', { n: total - run.results.length });
+  return '';
+}
+
+/**
+ * 导出会话：只有 1 个时下载单个文件；多个时请求 POST /api/export 打包成 zip，按响应中的文件名下载。
+ * items 为 [{ agent, native_id }]，format 为 'md' 或 'json'。
+ */
+async function downloadExport(items, format) {
+  const save = (href, name) => {
+    const a = h('a', { href, download: name });
+    document.body.append(a);
+    a.click();
+    a.remove();
+  };
+  if (items.length === 1) {
+    save(`/api/sessions/${items[0].agent}/${encodeURIComponent(items[0].native_id)}/export?format=${format}`, '');
+    return;
+  }
+  toast(t('正在打包 {n} 个会话…', { n: items.length }));
+  try {
+    const resp = await fetch('/api/export', {
+      method: 'POST',
+      headers: { 'X-Agent-Session-Index-Token': TOKEN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items, format }),
+    });
+    if (!resp.ok) {
+      const data = await resp.json().catch(() => ({}));
+      throw new Error(resp.status === 403 ? t('服务已重启或页面已过期，请刷新页面后重试') : data.error || t('请求失败({status})', { status: resp.status }));
+    }
+    // 服务返回 attachment; filename="agent-sessions-…zip"，去掉文件名两侧的引号。
+    const name = (resp.headers.get('Content-Disposition') || '').split('filename=')[1]?.slice(1, -1) || 'agent-sessions.zip';
+    const url = URL.createObjectURL(await resp.blob());
+    save(url, name);
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    toast(t('已导出 {n} 个会话', { n: items.length }));
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+let exportMenuSeq = 0;
+
+/** “导出”按钮与弹出菜单(Markdown、JSON)；getItems() 在选格式时返回要导出的会话 [{ agent, native_id }]。 */
+function exportMenu(getItems, cls = 'btn sm') {
+  const id = `export-menu-${++exportMenuSeq}`;
+  const menu = h('div', { class: 'menu', id, popover: 'auto', role: 'menu' },
+    ...[['md', 'Markdown'], ['json', 'JSON']].map(([format, label]) => h('button', {
+      type: 'button', role: 'menuitem',
+      onclick: () => { menu.hidePopover(); downloadExport(getItems(), format); },
+    }, label)));
+  const btn = h('button', { class: cls, type: 'button', popovertarget: id, 'aria-haspopup': 'menu' }, t('导出'));
+  // 弹出层在顶层显示，打开前按按钮的位置定位：右边与按钮对齐，放在按钮下方。
+  menu.addEventListener('beforetoggle', (e) => {
+    if (e.newState !== 'open') return;
+    const r = btn.getBoundingClientRect();
+    menu.style.top = `${r.bottom + 4}px`;
+    menu.style.right = `${Math.max(8, innerWidth - r.right)}px`;
+  });
+  // 打开后才能量出菜单高度：下方放不下(例如贴在窗口底部的操作栏)时改为在按钮上方展开。
+  menu.addEventListener('toggle', (e) => {
+    if (e.newState !== 'open' || menu.getBoundingClientRect().bottom <= innerHeight - 8) return;
+    menu.style.top = `${Math.max(8, btn.getBoundingClientRect().top - menu.offsetHeight - 4)}px`;
+  });
+  return h('span', { class: 'menu-wrap' }, btn, menu);
+}
+
 // ---- 外壳：导航与同步状态 ----
 
 const PAGES = [
@@ -224,7 +396,11 @@ function parseHash() {
   return { page: m?.[1] || 'sessions', params: new URLSearchParams(m?.[2] || '') };
 }
 
+// 每次切换页面加一；异步操作返回时据此判断发起时的页面是否仍有效，页面已切换就不再改动页面和地址。
+let routeSeq = 0;
+
 async function route() {
+  routeSeq += 1;
   const { page, params } = parseHash();
   const pages = { sessions: sessionsPage, sources: sourcesPage, cleanup: cleanupPage, trash: trashPage, settings: settingsPage, api: apiPage };
   const current = page in pages ? page : 'sessions';
@@ -250,6 +426,16 @@ window.addEventListener('hashchange', route);
 // loadingFirst 为新查询首屏尚未返回，此时不允许按旧列表分页。
 // sort 为空表示按相关度(接口默认)，'updated' 表示按最后更新；只在有关键词时起作用。
 const search = { q: '', agents: new Set(), cwd: '', days: '', subagents: false, sort: '', items: [], total: 0, selected: null, seq: 0, loadingFirst: false };
+// 批量勾选：group 为会话页的勾选组件；picked 为已选会话的数据(键同 key(meta))，含“选择全部符合条件的”取回的没有列出的会话；
+// rowErrors 为批量操作失败的原因；selecting 为窄屏的勾选模式(600px 及以下勾选框默认隐藏)。
+search.group = null;
+search.picked = new Map();
+search.rowErrors = new Map();
+search.selecting = false;
+// busy 为批量操作进行中：选择栏显示进度，列表不可操作。
+search.busy = false;
+// “选择全部符合条件的”一次最多选中的会话数，与接口 /api/sessions/matching 的上限一致。
+const MATCHING_LIMIT = 1000;
 let detailSeq = 0;
 // 当前会话页的筛选控件与各 agent 会话数，清除筛选时据此同步界面。
 let filterUI = null;
@@ -349,7 +535,12 @@ async function sessionsPage(main, params) {
   const sort = h('select', { class: 'results-sort', id: 'results-sort', 'aria-label': t('排序方式') },
     h('option', { value: '' }, t('按相关度')), h('option', { value: 'updated' }, t('按最后更新')));
   sort.value = search.sort;
-  sort.addEventListener('change', () => { search.sort = sort.value; runSearch(true); });
+  // 排序只改变顺序，不清空已选。
+  sort.addEventListener('change', () => { search.sort = sort.value; runSearch(true, false, true); });
+  search.group = checkGroup(onPicked);
+  search.picked.clear();
+  search.rowErrors.clear();
+  search.selecting = false;
   filterUI = { chips, counts, cwd, days, clear };
   syncFilterUI();
 
@@ -361,16 +552,26 @@ async function sessionsPage(main, params) {
         cwd, days, h('label', {}, sub, t('包含子代理会话')), clear)),
     h('div', { class: 'split', id: 'split' },
       h('section', { class: 'pane list-pane' },
-        h('div', { class: 'results-head' }, h('span', { id: 'results-count' }), sort),
+        // 结果头：左格是全选框，与每行的勾选框对齐；有勾选时计数与排序原位换成选择栏，高度不变。
+        h('div', { class: 'results-head', id: 'results-head' },
+          h('div', { class: 'head-pick' }, search.group.master),
+          h('div', { class: 'head-main' },
+            h('span', { id: 'results-count' }),
+            h('div', { class: 'select-bar', id: 'select-bar', hidden: true }),
+            sort,
+            h('button', { class: 'link-btn select-toggle', id: 'select-toggle', type: 'button', onclick: toggleSelecting }, t('选择')))),
+        h('div', { class: 'select-all-note', id: 'select-all-note', hidden: true }),
         h('ul', { class: 'results', id: 'results', role: 'listbox', 'aria-label': t('搜索结果') }),
       ),
       h('section', { class: 'pane detail-pane', id: 'detail', 'aria-label': t('会话详情') },
         h('div', { class: 'empty', text: DETAIL_HINT })),
     ),
   );
-  await runSearch(true);
-  input.focus();
+  // 先记下地址中要打开的会话：首屏没有结果时(例如它在回收区、普通列表已空)runSearch 会清掉选择，
+  // 带 s 参数时保留，之后按 ID 单独打开详情。
   const sel = search.selected;
+  await runSearch(true, Boolean(sel));
+  input.focus();
   const slash = sel ? sel.indexOf('/') : -1;
   if (slash > 0 && sel.slice(0, slash) in AGENTS) openDetail(sel.slice(0, slash), sel.slice(slash + 1));
   else if (sel) clearDetail();
@@ -385,11 +586,30 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-/** 搜索并刷新结果列表；reset 为 true 时从第一页重新取。keepDetail 为 true 时，没有结果也不清掉右侧正在看的会话。 */
-async function runSearch(reset, keepDetail = false) {
+/** 当前搜索条件的查询参数(不含分页)；搜索与“选择全部符合条件的”共用。 */
+function searchParams() {
+  const params = new URLSearchParams({ q: search.q });
+  if (search.agents.size) params.set('agents', [...search.agents].join(','));
+  if (search.cwd) params.set('cwd', search.cwd);
+  if (search.days) params.set('days', search.days);
+  if (search.subagents) params.set('subagents', 'true');
+  if (search.sort) params.set('sort', search.sort);
+  return params;
+}
+
+/**
+ * 搜索并刷新结果列表；reset 为 true 时从第一页重新取。keepDetail 为 true 时，没有结果也不清掉右侧正在看的会话。
+ * 换关键词或筛选条件时清空已选；keepPicked 为 true(改排序、保存别名、批量操作后刷新)时保留。
+ */
+async function runSearch(reset, keepDetail = false, keepPicked = false) {
   if (!reset && search.loadingFirst) return;
   const seq = ++search.seq;
   const offset = reset ? 0 : search.items.length;
+  if (reset && !keepPicked) {
+    search.picked.clear();
+    search.rowErrors.clear();
+    search.group?.clear();
+  }
   if (reset) {
     // 立即清空旧列表，旧列表上的“加载更多”随之消失。
     search.loadingFirst = true;
@@ -399,12 +619,9 @@ async function runSearch(reset, keepDetail = false) {
     syncHash();
     renderResults();
   }
-  const params = new URLSearchParams({ q: search.q, offset: String(offset), limit: '50' });
-  if (search.agents.size) params.set('agents', [...search.agents].join(','));
-  if (search.cwd) params.set('cwd', search.cwd);
-  if (search.days) params.set('days', search.days);
-  if (search.subagents) params.set('subagents', 'true');
-  if (search.sort) params.set('sort', search.sort);
+  const params = searchParams();
+  params.set('offset', String(offset));
+  params.set('limit', '50');
   let page;
   try {
     page = await api(`/api/sessions?${params}`);
@@ -419,6 +636,10 @@ async function runSearch(reset, keepDetail = false) {
   if (seq !== search.seq) return;
   search.loadingFirst = false;
   search.items.push(...page.items);
+  // 已选会话以最新的结果为准(例如批量移入失败后，会话的指纹已更新)。
+  for (const it of page.items) {
+    if (search.picked.has(key(it.meta))) search.picked.set(key(it.meta), { meta: it.meta, status: it.status, fingerprint: it.fingerprint, alias: it.alias });
+  }
   search.total = page.total;
   // 没有任何结果时右侧不再保留上一个会话，避免看起来像是它符合当前条件。
   if (reset && !search.total && search.selected && !keepDetail) clearDetail();
@@ -449,9 +670,12 @@ function renderResults() {
   document.getElementById('results-sort').hidden = searchTerms().length === 0;
   // 有搜索词时摘要显示两行命中上下文，否则只显示一行开头，让一屏放下更多会话。
   list.classList.toggle('has-query', searchTerms().length > 0);
+  list.classList.toggle('selecting', search.selecting);
   if (search.loadingFirst) {
     head.textContent = t('正在搜索…');
     list.replaceChildren();
+    search.group.setKeys([]);
+    renderSelectBar();
     return;
   }
   head.textContent = search.q.trim() ? t('找到 {n} 个会话', { n: search.total }) : t('共 {n} 个会话', { n: search.total });
@@ -470,10 +694,16 @@ function renderResults() {
     const dateLabel = newDay ? fmtDay(updated) : null;
     const yearLabel = newDay && updated.getFullYear() !== currentYear ? (LANG === 'en' ? String(updated.getFullYear()) : `${updated.getFullYear()}年`) : null; // i18n: 仅中文
     const timeLabel = updated ? pad(updated.getHours()) + ':' + pad(updated.getMinutes()) : '-';
+    const title = it.alias || m.title || t('未命名会话');
+    // 行内勾选框不单独占 Tab 停靠点：焦点在行上时按空格勾选。
+    const pick = search.group.box(key(m), t('选中“{title}”', { title: clip(title, 60) }));
+    pick.tabIndex = -1;
+    const failed = search.rowErrors.get(key(m));
     const li = h('li', {
       class: 'result', role: 'option', tabindex: '-1', 'aria-selected': String(search.selected === key(m)), 'data-index': i,
     },
       h('time', { class: 'result-date', datetime: updated?.toISOString(), title: fullTime },
+        pick,
         h('span', { class: 'sr-only', text: fullTime }),
         h('span', { class: 'date-scale', 'aria-hidden': 'true' },
           yearLabel ? h('span', { class: 'date-year', text: yearLabel }) : null,
@@ -482,8 +712,9 @@ function renderResults() {
         ),
       ),
       h('div', { class: 'result-copy' },
-        h('div', { class: 'title', text: it.alias || m.title || t('未命名会话') }),
+        h('div', { class: 'title', text: title }),
         h('div', { class: 'meta' },
+          failed ? h('span', { class: 'badge warn', title: failed, text: t('未完成') }) : null,
           h('span', { class: 'agent' }, agentIcon(m.agent), AGENTS[m.agent]),
           h('span', { text: t('{n} 条记录', { n: m.message_count }) }),
           it.match ? h('span', { class: 'hit-in', text: MATCH_LABELS[it.match] }) : null,
@@ -505,9 +736,15 @@ function renderResults() {
       if (e.key === 'ArrowDown') { e.preventDefault(); moveSelection(1); }
       if (e.key === 'ArrowUp') { e.preventDefault(); moveSelection(-1); }
       if (e.key === 'Enter') openDetail(m.agent, m.native_id);
+      // 空格勾选，Shift + 空格按范围勾选；⌘A 勾选已列出的全部；Esc 取消选择。
+      if (e.key === ' ') { e.preventDefault(); search.group.toggle(key(m), e.shiftKey); }
+      if (e.key === 'a' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); search.group.set(search.items.map((x) => key(x.meta)), true); }
+      if (e.key === 'Escape' && search.group.picked.size) { e.preventDefault(); search.group.clear(); }
     });
     return li;
   }));
+  search.group.setKeys(search.items.map((it) => key(it.meta)));
+  renderSelectBar();
   // 列表只有一个 Tab 停靠点：选中的会话，没有选中时是第一条。
   const stop = list.querySelector('[aria-selected="true"]') ?? list.querySelector('.result');
   stop?.setAttribute('tabindex', '0');
@@ -522,6 +759,205 @@ function renderResults() {
       : (filtered ? t('没有符合当前筛选的会话。') : t('还没有会话。到“数据源”页导入或同步。'));
     list.append(h('li', { class: 'empty' }, h('p', { text }), filtered ? h('button', { class: 'btn', onclick: clearFilters }, t('清除筛选')) : null));
   }
+}
+
+/** 勾选变化后：补齐已选会话的数据(取自已列出的结果)，去掉取消勾选的，再刷新选择栏。 */
+function onPicked() {
+  for (const k of search.group.picked) {
+    if (search.picked.has(k)) continue;
+    const it = search.items.find((x) => key(x.meta) === k);
+    if (it) search.picked.set(k, { meta: it.meta, status: it.status, fingerprint: it.fingerprint, alias: it.alias });
+  }
+  for (const k of [...search.picked.keys()]) if (!search.group.picked.has(k)) search.picked.delete(k);
+  renderSelectBar();
+}
+
+/** 已选会话的数据，供批量操作使用；只取界面上仍勾选的会话。 */
+function pickedItems() {
+  return [...search.group.picked].map((k) => search.picked.get(k)).filter(Boolean);
+}
+
+/**
+ * 还原成功后调用：还原接口返回前已把会话改回可搜索状态，并为对应 agent 排队同步。
+ * 发起时的会话页仍在(epoch 为发起时的 routeSeq)时按当前条件重新查询，让还原的会话回到列表中。
+ */
+function afterRestore(epoch) {
+  refreshSync();
+  if (epoch === routeSeq && document.getElementById('results')) runSearch(true, true, true);
+  // 移入后切到了回收区再点“撤销”：刷新正在查看的回收区，去掉已还原的条目。
+  if (trashView?.epoch === routeSeq && document.querySelector('.trash-results')) trashView.reload().catch((e) => toast(e.message, true));
+}
+
+/** 窄屏(600px 及以下)切换勾选模式；退出时取消选择。 */
+function toggleSelecting() {
+  search.selecting = !search.selecting;
+  if (!search.selecting) search.group.clear();
+  renderResults();
+}
+
+/** 按当前条件选中全部符合条件的会话(最多 MATCHING_LIMIT 个，按最后更新倒序)。取回前条件已改变时放弃。 */
+async function pickAllMatching() {
+  const seq = search.seq;
+  try {
+    const r = await api(`/api/sessions/matching?${searchParams()}`);
+    if (seq !== search.seq) return;
+    // 以接口结果为本次的完整选择：超过上限时接口按最后更新取前 1000 个，先前勾选的其他会话一并取消。
+    search.group.clear();
+    for (const it of r.items) search.picked.set(key(it.session), { meta: it.session, status: it.status, fingerprint: it.fingerprint, alias: it.alias });
+    search.group.set(r.items.map((it) => key(it.session)), true);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+/** 复制已选会话的 ID，每行一个。 */
+function copyPickedIds() {
+  const ids = pickedItems().map((p) => p.meta.native_id);
+  copyText(ids.join('\n')).then(() => toast(t('已复制 {n} 个会话 ID', { n: ids.length })), () => toast(t('复制失败，请手动选择文字复制'), true));
+}
+
+/**
+ * 把已选会话移入回收区：不能删除的 agent 跳过；确认框按 agent、两级删除和可能仍在运行分别说明。
+ * 移走的从列表中去掉，失败的保持勾选并在行内显示原因；提示中可以撤销(批量还原这次移入成功的)。
+ */
+async function batchTrash() {
+  const all = pickedItems();
+  const items = all.filter((p) => AGENT_SPECS[p.meta.agent]?.deletable);
+  const skipped = all.filter((p) => !AGENT_SPECS[p.meta.agent]?.deletable);
+  if (!items.length) {
+    toast(t('选中的会话都不能在本工具中删除'), true);
+    return;
+  }
+  const perAgent = {};
+  items.forEach((p) => (perAgent[p.meta.agent] = (perAgent[p.meta.agent] ?? 0) + 1));
+  const agents = Object.entries(perAgent).map(([a, n]) => t('{agent} {n} 个', { agent: AGENTS[a], n })).join(t('、'));
+  const missing = items.filter((p) => p.status === 'missing').length;
+  const recent = items.filter((p) => p.meta.updated_at && Date.now() - p.meta.updated_at < RECENT_MS).length;
+  const lines = [t('将把选中的 {n} 个会话移入回收区：{agents}。可以在回收区还原。', { n: items.length, agents })];
+  if (items.length - missing) lines.push(t('{n} 个将在彻底删除时从 agent 中删除原始会话，本工具保留对话文字', { n: items.length - missing }));
+  if (missing) lines.push(t('{n} 个原始会话已不存在，彻底删除时删除本工具中保留的记录', { n: missing }));
+  if (skipped.length) {
+    const names = [...new Set(skipped.map((p) => AGENTS[p.meta.agent]))].join(t('、'));
+    lines.push(t('{n} 个 {names} 会话不能在本工具中删除，将跳过', { n: skipped.length, names }));
+  }
+  if (recent) lines.push({ text: t('其中 {n} 个会话最近 5 分钟内有更新，可能仍在运行。', { n: recent }), warn: true });
+  if (!(await confirmDialog(t('批量移入回收区'), lines, t('移入回收区'), true))) return;
+  // 会话页每次进入都会新建勾选组件：返回时组件已变说明页面已切换，只提示结果，不改动当时的页面和地址。
+  const group = search.group;
+  const epoch = routeSeq;
+  const stillHere = () => epoch === routeSeq && search.group === group && document.getElementById('results');
+  // 分批提交，选择栏显示进度并可停止；期间列表不可操作。
+  const progress = batchProgress(t('正在移入回收区'), items.length);
+  const listEl = document.getElementById('results');
+  search.busy = true;
+  listEl.inert = true;
+  listEl.classList.add('busy');
+  document.getElementById('select-bar').replaceChildren(progress.el);
+  const run = await runInChunks(
+    items.map((p) => ({ agent: p.meta.agent, native_id: p.meta.native_id, fingerprint: p.fingerprint })),
+    (chunk) => api('/api/cleanup/apply', { method: 'POST', body: { items: chunk } }),
+    progress.update,
+    progress.stopped,
+  );
+  search.busy = false;
+  listEl.inert = false;
+  listEl.classList.remove('busy');
+  if (run.error && !run.results.length) {
+    toast(run.error.message, true);
+    renderSelectBar();
+    return;
+  }
+  const res = run.results;
+  const done = res.filter((r) => !r.error);
+  const failed = res.filter((r) => r.error);
+  const moved = new Set(done.map((r) => `${r.agent}/${r.native_id}`));
+  const entries = done.map((r) => r.entry);
+  const base = failed.length
+    ? t('已移入 {done} 个，{failed} 个失败：{error}', { done: done.length, failed: failed.length, error: failed[0].error })
+    : t('已移入 {n} 个会话', { n: done.length });
+  const note = interruptNote(run, items.length);
+  const message = note ? `${base}${t('；')}${note}` : base;
+  const undo = entries.length ? {
+    label: t('撤销'),
+    run: async () => {
+      try {
+        const undoEpoch = routeSeq;
+        const r = await api('/api/trash/batch', { method: 'POST', body: { action: 'restore', entries } });
+        const bad = r.filter((x) => x.error);
+        toast(bad.length
+          ? t('已还原 {done} 个，{failed} 个失败：{error}', { done: r.length - bad.length, failed: bad.length, error: bad[0].error })
+          : t('已还原 {n} 个会话', { n: r.length }), bad.length > 0);
+        if (r.length > bad.length) afterRestore(undoEpoch);
+      } catch (e) {
+        toast(e.message, true);
+      }
+    },
+  } : null;
+  if (!stillHere()) {
+    toast(message, failed.length > 0 || Boolean(run.error), undo);
+    renderSelectBar();
+    return;
+  }
+  search.rowErrors.clear();
+  failed.forEach((r) => search.rowErrors.set(`${r.agent}/${r.native_id}`, r.error));
+  search.group.set([...moved], false);
+  if (search.selected && moved.has(search.selected)) clearDetail(t('会话已移入回收区，可以在“回收区”页还原。'));
+  // 按当前条件重新查询，列表与总数以服务端为准；保留失败项的勾选，并换成最新数据(再次提交时用新的指纹)。
+  await runSearch(true, true, true);
+  const listed = new Set(search.items.map((it) => key(it.meta)));
+  await Promise.all(failed.map(async (r) => {
+    const k = `${r.agent}/${r.native_id}`;
+    if (listed.has(k) || !search.group.picked.has(k)) return;
+    try {
+      const d = await api(`/api/sessions/${r.agent}/${encodeURIComponent(r.native_id)}`);
+      // 读取期间可能已换条件或取消勾选：只更新仍勾选的会话。
+      if (stillHere() && search.group.picked.has(k)) search.picked.set(k, { meta: d.session, status: d.status, fingerprint: d.fingerprint, alias: d.alias });
+    } catch {
+      // 读取失败时保留原数据，再次提交会得到同样的说明。
+    }
+  }));
+  toast(message, failed.length > 0 || Boolean(run.error), undo);
+}
+
+/**
+ * 结果头：没有勾选时显示计数与排序；有勾选时原位换成选择栏(已选数量与批量操作)。
+ * 已列出的全部勾选且还有没列出的时，结果头下方提示可以选择全部符合条件的。
+ */
+function renderSelectBar() {
+  const bar = document.getElementById('select-bar');
+  // 批量操作进行中，选择栏显示的是进度，不重绘。
+  if (!bar || search.busy) return;
+  const n = search.group.picked.size;
+  document.getElementById('results-head').classList.toggle('picking', n > 0);
+  document.getElementById('results-head').classList.toggle('selecting', search.selecting);
+  document.getElementById('results-count').hidden = n > 0;
+  document.getElementById('results-sort').hidden = n > 0 || searchTerms().length === 0;
+  document.getElementById('select-toggle').textContent = search.selecting ? t('完成') : t('选择');
+  bar.hidden = n === 0;
+  bar.replaceChildren(...(n ? [
+    h('span', { class: 'picked-count', text: t('已选 {n} 个', { n }) }),
+    h('span', { class: 'bar-actions' },
+      exportMenu(() => pickedItems().map(({ meta }) => ({ agent: meta.agent, native_id: meta.native_id }))),
+      h('button', { class: 'btn sm', type: 'button', onclick: copyPickedIds }, t('复制会话 ID')),
+      h('button', { class: 'btn sm danger', type: 'button', onclick: batchTrash }, t('移入回收区')),
+      iconButton(t('取消选择'), 'close', () => search.group.clear())),
+  ] : []));
+
+  const note = document.getElementById('select-all-note');
+  const listed = search.items.map((it) => key(it.meta));
+  const allListed = listed.length > 0 && listed.every((k) => search.group.picked.has(k));
+  if (!allListed || search.total <= listed.length) {
+    note.hidden = true;
+    return;
+  }
+  const cap = Math.min(search.total, MATCHING_LIMIT);
+  note.hidden = false;
+  note.replaceChildren(...(n >= cap
+    ? [search.total > MATCHING_LIMIT ? t('已选按最后更新的前 {n} 个会话。', { n }) : t('已选全部符合条件的 {n} 个会话。', { n }),
+       h('button', { class: 'link-btn', type: 'button', onclick: () => search.group.clear() }, t('取消选择'))]
+    : [t('已选列出的 {n} 个。', { n: listed.length }),
+       h('button', { class: 'link-btn', type: 'button', onclick: pickAllMatching },
+         search.total > MATCHING_LIMIT ? t('选择前 {n} 个', { n: MATCHING_LIMIT }) : t('选择全部符合条件的 {n} 个', { n: search.total }))]));
 }
 
 /** 键盘上下移动选中项；停下 200ms 后自动打开，按住方向键快速移动时不会逐条读取。在第一条按 ↑ 回到搜索框。 */
@@ -626,7 +1062,8 @@ function renderDetail(pane, d, terms) {
     target,
     h('button', { class: 'btn', onclick: () => handoff(m, target.value) }, t('交给其他 agent 继续')),
     h('button', {
-      class: 'btn danger push', disabled: !d.deletable, title: d.deletable ? null : t('{agent} 会话请在 {agent} 中删除', { agent: AGENTS[m.agent] }),
+      class: 'btn danger push', disabled: !d.deletable || d.status === 'trashed',
+      title: d.deletable ? null : t('{agent} 会话请在 {agent} 中删除', { agent: AGENTS[m.agent] }),
       onclick: () => trashSession(m, d.fingerprint, d.status === 'missing'),
     }, t('移入回收区')),
   );
@@ -666,7 +1103,7 @@ function renderDetail(pane, d, terms) {
         // 别名参与匹配和排序：有关键词时重新搜索，但保留正在看的会话；没有关键词时列表按时间排序，只更新这一项的标题。
         const listed = search.items.find((it) => key(it.meta) === key(m));
         if (searchTerms().length) {
-          runSearch(true, true);
+          runSearch(true, true, true);
         } else if (listed) {
           listed.alias = r.alias;
           renderResults();
@@ -697,6 +1134,8 @@ function renderDetail(pane, d, terms) {
     h('button', { class: 'btn back', onclick: () => document.getElementById('split')?.classList.remove('showing-detail') }, t('返回列表')),
     headBox,
     d.status === 'missing' ? h('p', { class: 'notice', text: t('原始会话已不存在，无法恢复。下方是已索引的对话正文。') }) : null,
+    d.status === 'trashed' ? h('p', { class: 'notice' }, t('这个会话在回收区中。'), ' ',
+      h('button', { class: 'link-btn', type: 'button', onclick: (e) => restoreFromDetail(m, e.currentTarget) }, t('还原'))) : null,
     d.load_error ? h('p', { class: 'notice', text: t('{error}。下方是已索引的对话正文。', { error: d.load_error }) }) : null,
     actions,
     d.deletable ? null : h('p', { class: 'hint', text: t('{agent} 会话请在 {agent} 中删除。', { agent: AGENTS[m.agent] }) }),
@@ -759,6 +1198,24 @@ async function handoff(m, target) {
   }
 }
 
+/** 从详情还原回收区中的会话：按 agent 与会话 ID 找到回收区条目后还原，再重新打开详情。 */
+async function restoreFromDetail(m, btn) {
+  const epoch = routeSeq;
+  btn.disabled = true;
+  try {
+    const entry = (await api('/api/trash')).find((it) => it.agent === m.agent && it.native_id === m.native_id);
+    if (!entry) throw new Error(t('回收区中找不到这个会话'));
+    await api(`/api/trash/${encodeURIComponent(entry.id)}/restore`, { method: 'POST', body: {} });
+    toast(t('已还原'));
+    afterRestore(epoch);
+    // 还原期间已切到别的会话或页面时只提示结果。
+    if (epoch === routeSeq && btn.isConnected) openDetail(m.agent, m.native_id);
+  } catch (e) {
+    toast(e.message, true);
+    btn.disabled = false;
+  }
+}
+
 /** 移入回收区。原始会话还在时属于第一级删除，已不存在时属于第二级，确认框分别说明彻底删除后的结果。 */
 async function trashSession(m, fingerprint, missing) {
   const title = t('“{title}”', { title: clip(m.title || t('未命名会话'), 80) });
@@ -771,15 +1228,17 @@ async function trashSession(m, fingerprint, missing) {
     const r = await api(`/api/sessions/${m.agent}/${encodeURIComponent(m.native_id)}/trash`, { method: 'POST', body: { fingerprint } });
     search.items = search.items.filter((it) => key(it.meta) !== key(m));
     search.total = Math.max(0, search.total - 1);
+    if (search.group?.picked.has(key(m))) search.group.set([key(m)], false);
     renderResults();
     clearDetail(t('会话已移入回收区，可以在“回收区”页还原。'));
     toast(t('已移入回收区'), false, {
       label: t('撤销'),
       run: async () => {
         try {
+          const undoEpoch = routeSeq;
           await api(`/api/trash/${encodeURIComponent(r.entry)}/restore`, { method: 'POST', body: {} });
-          toast(t('已还原，同步完成后会回到列表中'));
-          refreshSync();
+          toast(t('已还原'));
+          afterRestore(undoEpoch);
         } catch (e) {
           toast(e.message, true);
         }
@@ -1142,6 +1601,8 @@ async function cleanupPage(main) {
   const subOnly = h('input', { type: 'checkbox' });
   const before = h('input', { type: 'date', 'aria-label': t('最后更新早于') });
   const cwd = h('input', { type: 'text', placeholder: t('工作目录包含'), 'aria-label': t('工作目录包含') });
+  // 关键词规则同会话搜索：匹配标题、别名和对话内容，多个关键词用空格分隔。
+  const kw = h('input', { type: 'text', placeholder: t('标题或对话内容包含，多个关键词用空格分隔'), 'aria-label': t('关键词') });
   const results = h('div', { class: 'cleanup-results' });
   // 作废提示放在预览之后并贴住窗口底部，出现时不挤动上方内容，滚到表格中间也看得到。
   const staleNote = h('p', { class: 'notice stale-note', hidden: true, role: 'status', text: t('条件已修改，上面的结果已过期，请重新预览。') });
@@ -1154,6 +1615,7 @@ async function cleanupPage(main) {
     subagents_only: subOnly.checked,
     before: before.value ? new Date(`${before.value}T00:00:00`).getTime() : null,
     cwd: cwd.value || null,
+    q: kw.value.trim() || null,
   });
 
   const runPreview = async () => {
@@ -1161,7 +1623,7 @@ async function cleanupPage(main) {
     try {
       const r = await api('/api/cleanup/preview', { method: 'POST', body });
       r.missingOnly = body.missing_only;
-      const conditioned = body.agents.length > 0 || body.empty_only || body.subagents_only || body.before !== null || body.cwd !== null;
+      const conditioned = body.agents.length > 0 || body.empty_only || body.subagents_only || body.before !== null || body.cwd !== null || body.q !== null;
       renderPreview(r, conditioned);
     } catch (e) {
       toast(e.message, true);
@@ -1169,28 +1631,24 @@ async function cleanupPage(main) {
   };
 
   const renderPreview = (r, conditioned) => {
-    // 没设任何条件时列出的是全部可清理的会话，默认都不勾选，避免一次确认就移走全部。
-    const rows = r.items.map((it) => ({
-      it, box: h('input', { type: 'checkbox', checked: conditioned, 'aria-label': t('选中“{title}”', { title: clip(it.session.title || t('未命名会话'), 60) }) }),
-    }));
-    const all = h('input', { type: 'checkbox', 'aria-label': t('全选') });
     const count = h('span', { class: 'hint' });
     const apply = h('button', { class: 'btn primary danger' });
+    const applyBar = h('div', { class: 'apply-bar' }, count, apply);
     const sync = () => {
-      const n = rows.filter((x) => x.box.checked).length;
-      all.checked = n > 0 && n === rows.length;
-      all.indeterminate = n > 0 && n < rows.length;
+      const n = group.picked.size;
       apply.disabled = n === 0;
       apply.textContent = n ? t('将选中的 {n} 个移入回收区', { n }) : t('移入回收区');
       count.textContent = t('已选 {n} 个，共列出 {total} 个', { n, total: rows.length });
     };
-    all.addEventListener('change', () => {
-      rows.forEach((x) => (x.box.checked = all.checked));
-      sync();
-    });
-    rows.forEach((x) => x.box.addEventListener('change', sync));
+    const group = checkGroup(sync);
+    const rows = r.items.map((it) => ({
+      it, box: group.box(key(it.session), t('选中“{title}”', { title: clip(it.session.title || t('未命名会话'), 60) })),
+    }));
+    group.setKeys(r.items.map((it) => key(it.session)));
+    // 没设任何条件时列出的是全部可清理的会话，默认都不勾选，避免一次确认就移走全部。
+    if (conditioned) group.set(r.items.map((it) => key(it.session)), true);
     apply.addEventListener('click', async () => {
-      const chosen = rows.filter((x) => x.box.checked).map((x) => x.it);
+      const chosen = r.items.filter((it) => group.picked.has(key(it.session)));
       if (!chosen.length) return;
       const perAgent = {};
       chosen.forEach((it) => (perAgent[it.session.agent] = (perAgent[it.session.agent] ?? 0) + 1));
@@ -1203,17 +1661,26 @@ async function cleanupPage(main) {
       if (recent) lines.push({ text: t('其中 {n} 个会话最近 5 分钟内有更新，可能仍在运行。', { n: recent }), warn: true });
       if (r.total > r.items.length) lines.push(t('另有 {n} 个符合条件的会话没有列出，这次不会处理。', { n: r.total - r.items.length }));
       if (!(await confirmDialog(t('批量移入回收区'), lines, t('移入回收区'), true))) return;
-      apply.disabled = true;
-      try {
-        const items = chosen.map((it) => ({ agent: it.session.agent, native_id: it.session.native_id, fingerprint: it.fingerprint }));
-        const res = await api('/api/cleanup/apply', { method: 'POST', body: { items } });
-        const failed = res.filter((x) => x.error);
-        toast(failed.length ? t('已移入 {done} 个，{failed} 个失败：{error}', { done: res.length - failed.length, failed: failed.length, error: failed[0].error }) : t('已移入 {n} 个会话', { n: res.length }), failed.length > 0);
-        runPreview();
-      } catch (e) {
-        toast(e.message, true);
-        apply.disabled = false;
-      }
+      // 分批提交，操作栏显示进度并可停止；期间预览表格不可操作。
+      const progress = batchProgress(t('正在移入回收区'), chosen.length);
+      applyBar.replaceChildren(progress.el);
+      // 只冻结表格，进度里的“停止”按钮仍可点击。
+      const table = preview.querySelector('table');
+      if (table) table.inert = true;
+      const run = await runInChunks(
+        chosen.map((it) => ({ agent: it.session.agent, native_id: it.session.native_id, fingerprint: it.fingerprint })),
+        (chunk) => api('/api/cleanup/apply', { method: 'POST', body: { items: chunk } }),
+        progress.update,
+        progress.stopped,
+      );
+      const res = run.results;
+      const failed = res.filter((x) => x.error);
+      const base = failed.length
+        ? t('已移入 {done} 个，{failed} 个失败：{error}', { done: res.length - failed.length, failed: failed.length, error: failed[0].error })
+        : t('已移入 {n} 个会话', { n: res.length });
+      const note = interruptNote(run, chosen.length);
+      toast(run.error && !res.length ? run.error.message : note ? `${base}${t('；')}${note}` : base, failed.length > 0 || Boolean(run.error));
+      runPreview();
     });
     sync();
 
@@ -1221,7 +1688,7 @@ async function cleanupPage(main) {
       h('p', { class: 'lead', text: r.total > r.items.length ? t('符合条件的有 {total} 个会话，下面列出最早的 {n} 个。', { total: r.total, n: r.items.length }) : t('符合条件的有 {total} 个会话。', { total: r.total }) }),
       conditioned || !r.items.length ? null : h('p', { class: 'notice', text: t('没有设置任何条件，下面列出的是全部可清理的会话，默认都不勾选。') }),
       r.items.length ? h('table', { class: 'plain cleanup-table' },
-        h('thead', {}, h('tr', {}, h('th', { class: 'check-cell' }, all), h('th', { text: t('会话') }), h('th', { text: 'Agent' }), h('th', { text: t('最后更新') }), h('th', { text: t('记录数') }))),
+        h('thead', {}, h('tr', {}, h('th', { class: 'check-cell' }, group.master), h('th', { text: t('会话') }), h('th', { text: 'Agent' }), h('th', { text: t('最后更新') }), h('th', { text: t('记录数') }))),
         h('tbody', {}, ...rows.map(({ it, box }) => h('tr', {},
           h('td', { class: 'check-cell' }, box),
           h('td', {},
@@ -1232,7 +1699,7 @@ async function cleanupPage(main) {
           h('td', { class: 'nowrap', text: fmtTime(it.session.updated_at) }),
           h('td', { class: 'nowrap', text: t('{n} 条记录', { n: it.session.message_count }) }),
         )))) : null,
-      r.items.length ? h('div', { class: 'apply-bar' }, count, apply) : null,
+      r.items.length ? applyBar : null,
     );
     staleNote.hidden = true;
     results.replaceChildren(preview, staleNote);
@@ -1254,6 +1721,7 @@ async function cleanupPage(main) {
       h('span', { class: 'hint', text: t('不选表示全部') })),
     h('div', { class: 'field' }, h('span', { text: t('条件') }), h('label', { class: 'check' }, empty, t('空会话(没有用户提问)')), h('label', { class: 'check' }, subOnly, t('仅子代理会话'))),
     h('div', { class: 'field' }, h('span', { text: t('最后更新早于') }), before),
+    h('div', { class: 'field' }, h('span', { text: t('关键词') }), kw),
     h('div', { class: 'field' }, h('span', { text: t('工作目录') }), cwd),
     h('div', { class: 'actions' }, h('button', { class: 'btn primary', onclick: runPreview }, t('预览'))),
   );
@@ -1270,53 +1738,279 @@ async function cleanupPage(main) {
 
 // ---- 回收区页 ----
 
+// 当前回收区页的 { epoch, reload }；页面已切换时 epoch 与 routeSeq 不同。
+let trashView = null;
+
+/**
+ * 回收区页：搜索(标题、别名、对话内容、会话 ID)、按 agent 与状态筛选、排序；表格中逐条操作，
+ * 勾选后在底部操作栏批量还原、彻底删除、重试或导出。批量与单条操作都走 POST /api/trash/batch。
+ */
 async function trashPage(main) {
-  const entries = await api('/api/trash');
+  let entries = await api('/api/trash');
+  // q 为关键词，hits 为全文搜索命中的会话(键为 agent/native_id，值为摘要)，没有关键词时为 null；
+  // errors 为上次操作失败的原因(键为条目 ID)。
+  // pending 为关键词已改、对应的查询还没完成：期间旧结果变灰且不可操作，排序、筛选重绘也保持不变。
+  const view = { q: '', agents: new Set(), state: '', sort: 'trashed', hits: null, seq: 0, pending: false, errors: new Map() };
+  // 批量操作进行中：操作栏显示进度，表格和“清空回收区”不可操作。
+  let busy = false;
   const stateText = { trashed: t('在回收区'), needs_attention: t('需要处理') };
-  const act = (fn) => async (e) => {
-    e.target.disabled = true;
-    try {
-      await fn();
-      trashPage(main);
-    } catch (err) {
-      toast(err.message, true);
-      e.target.disabled = false;
-    }
-  };
   // 清单没有源步骤，说明移入时原始会话已不存在，彻底删除的是本工具中保留的记录(第二级)。
   const indexOnly = (item) => !item.steps.length;
-  const rows = entries.map((item) => h('div', { class: 'row' },
-    h('div', {},
-      h('div', { class: 'name' }, agentIcon(item.agent), h('span', { class: 'clamp-1', text: item.title || t('未命名会话') }),
-        h('span', { class: item.state === 'needs_attention' ? 'badge warn' : 'badge', text: stateText[item.state] ?? item.state })),
-      h('div', { class: 'sub' }, AGENTS[item.agent], t('，移入时间：'), fmtTime(item.trashed_at),
-        indexOnly(item) ? t('，原始会话已不存在，彻底删除时删除本工具中的记录') : t('，彻底删除时删除原始会话，本工具保留对话文字')),
-      item.cwd ? h('div', { class: 'sub mono', text: item.cwd }) : null,
-      item.error ? h('div', { class: 'error', text: item.error }) : null,
-    ),
-    h('div', { class: 'btns' },
-      item.state === 'trashed' ? h('button', { class: 'btn', onclick: act(async () => {
-        await api(`/api/trash/${item.id}/restore`, { method: 'POST', body: {} });
-        toast(t('已还原'));
-      }) }, t('还原')) : null,
-      item.state === 'needs_attention' ? h('button', { class: 'btn', onclick: act(async () => {
-        await api(`/api/trash/${item.id}/retry`, { method: 'POST', body: {} });
-        toast(t('已重试'));
-      }) }, t('重试')) : null,
-      item.state === 'trashed' ? h('button', { class: 'btn danger', onclick: async (e) => {
-        const title = t('“{title}”', { title: clip(item.title || t('未命名会话'), 80) });
-        const line = indexOnly(item)
-          ? t('将永久删除本工具中保留的{title}的对话文字，删除后无法再搜索和查看。', { title })
-          : t('将从 {agent} 中永久删除{title}的原始会话，无法还原。本工具仍保留对话文字，可以搜索和查看，但不能再恢复这个会话。', { agent: AGENTS[item.agent], title });
-        if (!(await confirmDialog(t('彻底删除'), [line], t('彻底删除'), true))) return;
-        await act(async () => {
-          await api(`/api/trash/${item.id}`, { method: 'DELETE' });
-          toast(indexOnly(item) ? t('已删除本工具中的记录') : t('已从 {agent} 中删除，本工具保留了对话文字', { agent: AGENTS[item.agent] }));
-        })(e);
-      } }, t('彻底删除')) : null,
-    ),
-  ));
-  const clearAll = h('button', { class: 'btn danger', disabled: !entries.some((item) => item.state === 'trashed'), onclick: async () => {
+  const ekey = (item) => `${item.agent}/${item.native_id}`;
+  const results = h('div', { class: 'trash-results' });
+  const bar = h('div', { class: 'apply-bar', hidden: true });
+  const group = checkGroup(() => renderBar());
+
+  const input = h('input', {
+    type: 'search', placeholder: t('搜索回收区中的标题、对话内容或会话 ID'), 'aria-label': t('搜索回收区'), autocomplete: 'off',
+  });
+  const chips = h('div', { class: 'chips', role: 'group', 'aria-label': t('按 agent 筛选') });
+  const stateSel = h('select', { 'aria-label': t('状态') },
+    ...[['', t('全部状态')], ['trashed', t('在回收区')], ['needs_attention', t('需要处理')]].map(([v, label]) => h('option', { value: v }, label)));
+  const sortSel = h('select', { 'aria-label': t('排序方式') },
+    ...[['trashed', t('按移入时间')], ['updated', t('按最后更新')]].map(([v, label]) => h('option', { value: v }, label)));
+  const clearAll = h('button', { class: 'btn danger push', type: 'button', onclick: () => clearTrash() }, t('清空回收区'));
+
+  // 条件改变时清空已选，避免看不见的条目被一起处理。
+  const changed = () => {
+    group.clear();
+    render();
+  };
+
+  /** 有关键词时按页取回回收区中全文命中的全部会话；取回前关键词又变了就放弃。 */
+  const runQuery = async () => {
+    const seq = ++view.seq;
+    if (!view.q.trim()) {
+      view.hits = null;
+      view.pending = false;
+      changed();
+      return;
+    }
+    const hits = new Map();
+    try {
+      for (let offset = 0; ; offset += 200) {
+        const params = new URLSearchParams({ q: view.q, status: 'trashed', subagents: 'true', offset: String(offset), limit: '200' });
+        const page = await api(`/api/sessions?${params}`);
+        if (seq !== view.seq) return;
+        page.items.forEach((it) => hits.set(key(it.meta), it.snippet));
+        if (offset + 200 >= page.total) break;
+      }
+    } catch (e) {
+      // 全文查询失败时只按标题、别名、工作目录和会话 ID 在页面内匹配，并提示原因。
+      if (seq !== view.seq) return;
+      toast(e.message, true);
+      view.hits = null;
+      view.pending = false;
+      changed();
+      return;
+    }
+    view.hits = hits;
+    view.pending = false;
+    changed();
+  };
+  let debounce;
+  input.addEventListener('input', () => {
+    // 关键词一改就清空勾选，并立即让旧结果变灰、不可操作，直到这个关键词的查询完成(之后由 render 按 pending 维持)。
+    view.pending = true;
+    // 立即让在途的查询失效：它若在下面的防抖期间返回，不能写回旧结果、提前解冻。
+    view.seq += 1;
+    results.inert = true;
+    results.classList.add('stale');
+    group.clear();
+    clearTimeout(debounce);
+    debounce = setTimeout(() => { view.q = input.value; runQuery(); }, 250);
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && input.value) { e.preventDefault(); input.value = ''; view.q = ''; runQuery(); }
+  });
+  stateSel.addEventListener('change', () => { view.state = stateSel.value; changed(); });
+  sortSel.addEventListener('change', () => { view.sort = sortSel.value; render(); });
+
+  /** 当前条件下列出的条目：需要处理的固定在最前，其余按所选时间倒序。 */
+  const visible = () => {
+    const q = view.q.trim().toLowerCase();
+    const time = (it) => (view.sort === 'updated' ? it.updated_at : it.trashed_at) ?? 0;
+    return entries
+      .filter((it) => (!view.agents.size || view.agents.has(it.agent)) && (!view.state || it.state === view.state)
+        && (!q || view.hits?.has(ekey(it)) || [it.title, it.alias, it.cwd, it.native_id].some((v) => v?.toLowerCase().includes(q))))
+      .sort((a, b) => (b.state === 'needs_attention') - (a.state === 'needs_attention') || time(b) - time(a));
+  };
+
+  /** agent 筛选按键：只列回收区中有的 agent，带个数。 */
+  const renderChips = () => {
+    const counts = {};
+    entries.forEach((it) => (counts[it.agent] = (counts[it.agent] ?? 0) + 1));
+    chips.replaceChildren(...Object.keys(AGENTS).filter((a) => counts[a]).map((a) => h('button', {
+      class: 'chip', type: 'button', 'aria-pressed': String(view.agents.has(a)),
+      onclick: () => {
+        view.agents.has(a) ? view.agents.delete(a) : view.agents.add(a);
+        renderChips();
+        changed();
+      },
+    }, agentIcon(a), AGENTS[a], h('span', { class: 'count', text: counts[a] }))));
+  };
+
+  const clearFilters = () => {
+    view.agents.clear();
+    view.state = '';
+    stateSel.value = '';
+    input.value = '';
+    view.q = '';
+    renderChips();
+    runQuery();
+  };
+
+  const rowActions = (item) => (item.state === 'trashed'
+    ? [h('button', { class: 'btn sm', type: 'button', onclick: () => runBatch('restore', [item]) }, t('还原')),
+       h('button', { class: 'btn sm danger', type: 'button', onclick: () => purge([item]) }, t('彻底删除'))]
+    : [h('button', { class: 'btn sm', type: 'button', onclick: () => runBatch('retry', [item]) }, t('重试'))]);
+
+  const row = (item) => {
+    const title = item.alias || item.title || t('未命名会话');
+    const snippet = view.hits?.get(ekey(item));
+    const error = view.errors.get(item.id) || item.error;
+    return h('tr', {},
+      h('td', { class: 'check-cell' }, group.box(item.id, t('选中“{title}”', { title: clip(title, 60) }))),
+      h('td', {},
+        h('div', { class: 'trash-title' },
+          item.state === 'needs_attention' ? h('span', { class: 'badge warn', text: stateText.needs_attention }) : null,
+          // 在新标签页打开会话，不打断这里的筛选和勾选。
+          h('a', { class: 'clamp-2', href: `#/sessions?s=${encodeURIComponent(ekey(item))}`, target: '_blank', rel: 'noopener', text: title })),
+        item.cwd ? h('div', { class: 'hint mono clamp-1', title: item.cwd, text: item.cwd }) : null,
+        snippet ? snippetNode(snippet) : null,
+        h('div', { class: 'hint', text: indexOnly(item) ? t('原始会话已不存在，彻底删除时删除本工具中的记录') : t('彻底删除时删除原始会话，本工具保留对话文字') }),
+        error ? h('div', { class: 'error', text: error }) : null),
+      h('td', { class: 'nowrap' }, agentIcon(item.agent), ' ', AGENTS[item.agent]),
+      h('td', { class: 'nowrap', title: fmtTime(item.trashed_at), text: fmtTime(item.trashed_at) }),
+      h('td', { class: 'nowrap', text: item.message_count == null ? '-' : t('{n} 条记录', { n: item.message_count }) }),
+      h('td', { class: 'nowrap row-actions' }, ...rowActions(item)));
+  };
+
+  const render = () => {
+    const list = visible();
+    results.inert = view.pending || busy;
+    results.classList.toggle('stale', view.pending || busy);
+    clearAll.disabled = busy || !entries.some((it) => it.state === 'trashed');
+    group.setKeys(list.map((it) => it.id));
+    if (!entries.length) {
+      results.replaceChildren(h('div', { class: 'empty', text: t('回收区是空的。') }));
+    } else if (!list.length) {
+      results.replaceChildren(h('div', { class: 'empty' },
+        h('p', { text: t('没有符合条件的会话。') }), h('button', { class: 'btn', type: 'button', onclick: clearFilters }, t('清除筛选'))));
+    } else {
+      results.replaceChildren(h('table', { class: 'plain cleanup-table trash-table' },
+        h('thead', {}, h('tr', {},
+          h('th', { class: 'check-cell' }, group.master), h('th', { text: t('会话') }), h('th', { text: 'Agent' }),
+          h('th', { text: t('移入时间') }), h('th', { text: t('记录数') }), h('th', { class: 'row-actions', text: t('操作') }))),
+        h('tbody', {}, ...list.map(row))));
+    }
+    renderBar();
+  };
+
+  /** 底部操作栏：已选数量与可做的批量操作；选中项含需要处理的条目时，还原、彻底删除只处理在回收区的。 */
+  const renderBar = () => {
+    // 批量操作进行中操作栏显示进度，不重绘。
+    if (busy) return;
+    // 查询未完成时旧结果不可操作，操作栏也不显示。
+    const picked = view.pending ? [] : entries.filter((it) => group.picked.has(it.id));
+    bar.hidden = !picked.length;
+    if (!picked.length) {
+      bar.replaceChildren();
+      return;
+    }
+    const trashed = picked.filter((it) => it.state === 'trashed');
+    const attention = picked.filter((it) => it.state === 'needs_attention');
+    // replaceChildren 会把 null 当成文字“null”，先去掉不显示的按钮。
+    bar.replaceChildren(...[
+      h('span', { class: 'hint', text: t('已选 {n} 个', { n: picked.length }) }),
+      attention.length ? h('button', { class: 'btn', type: 'button', onclick: () => runBatch('retry', attention) }, t('重试')) : null,
+      trashed.length ? h('button', { class: 'btn', type: 'button', onclick: () => runBatch('restore', trashed) }, t('还原')) : null,
+      exportMenu(() => picked.map((it) => ({ agent: it.agent, native_id: it.native_id })), 'btn'),
+      trashed.length ? h('button', { class: 'btn primary danger', type: 'button', onclick: () => purge(picked) }, t('彻底删除')) : null,
+      iconButton(t('取消选择'), 'close', () => group.clear()),
+    ].filter(Boolean));
+  };
+
+  /** 重新读取回收区并保留指定条目的勾选(批量操作中失败的)。 */
+  const reload = async (keep = []) => {
+    entries = await api('/api/trash');
+    group.clear();
+    // 只恢复当前筛选下仍列出的条目的勾选(例如失败后变为“需要处理”、被状态筛选隐藏的不再勾选)。
+    // 新关键词的查询未完成时不恢复(当前列出的仍是旧结果)。
+    const ids = new Set(visible().map((it) => it.id));
+    const still = view.pending ? [] : keep.filter((id) => ids.has(id));
+    if (still.length) group.set(still, true);
+    renderChips();
+    render();
+  };
+
+  /** 对条目执行还原、彻底删除或重试；结束后提示成功与失败个数，失败原因显示在对应行，失败的保持勾选。 */
+  const runBatch = async (action, list) => {
+    // 分批提交，操作栏显示进度并可停止(Codex 会话每个约 1 秒，几百个要几分钟)。
+    const label = { restore: t('正在还原'), purge: t('正在彻底删除'), retry: t('正在重试') }[action];
+    const progress = batchProgress(label, list.length);
+    busy = true;
+    results.inert = true;
+    results.classList.add('stale');
+    clearAll.disabled = true;
+    bar.hidden = false;
+    bar.replaceChildren(progress.el);
+    const run = await runInChunks(
+      list.map((it) => it.id),
+      (chunk) => api('/api/trash/batch', { method: 'POST', body: { action, entries: chunk } }),
+      progress.update,
+      progress.stopped,
+    );
+    busy = false;
+    if (run.error && !run.results.length) {
+      toast(run.error.message, true);
+      await reload();
+      return;
+    }
+    const res = run.results;
+    const failed = res.filter((r) => r.error);
+    const done = res.length - failed.length;
+    view.errors = new Map(failed.map((r) => [r.entry, r.error]));
+    let message;
+    if (failed.length) {
+      message = t('{done} 个成功，{failed} 个失败：{error}', { done, failed: failed.length, error: failed[0].error });
+    } else if (action === 'restore') {
+      message = done === 1 ? t('已还原') : t('已还原 {n} 个会话', { n: done });
+    } else if (action === 'purge') {
+      message = done === 1 ? t('已彻底删除') : t('已彻底删除 {n} 个会话', { n: done });
+    } else {
+      message = done === 1 ? t('已重试') : t('已重试 {n} 个', { n: done });
+    }
+    const note = interruptNote(run, list.length);
+    toast(note ? `${message}${t('；')}${note}` : message, failed.length > 0 || Boolean(run.error));
+    if (action === 'restore' && done) refreshSync();
+    await reload(failed.map((r) => r.entry));
+  };
+
+  /** 彻底删除前确认：单个时说明这一个的后果；多个时按两级删除分别计数。需要处理的条目不处理。 */
+  const purge = async (list) => {
+    const items = list.filter((it) => it.state === 'trashed');
+    let lines;
+    if (items.length === 1 && list.length === 1) {
+      const [item] = items;
+      const title = t('“{title}”', { title: clip(item.alias || item.title || t('未命名会话'), 80) });
+      lines = [indexOnly(item)
+        ? t('将永久删除本工具中保留的{title}的对话文字，删除后无法再搜索和查看。', { title })
+        : t('将从 {agent} 中永久删除{title}的原始会话，无法还原。本工具仍保留对话文字，可以搜索和查看，但不能再恢复这个会话。', { agent: AGENTS[item.agent], title })];
+    } else {
+      const records = items.filter(indexOnly).length;
+      const parts = [
+        items.length - records ? t('{n} 个从 agent 中删除原始会话，本工具保留对话文字', { n: items.length - records }) : '',
+        records ? t('{n} 个删除本工具中保留的记录', { n: records }) : '',
+      ].filter(Boolean).join(t('；'));
+      lines = [t('选中的 {n} 个会话将被彻底删除，无法还原：{parts}。', { n: items.length, parts })];
+      if (list.length > items.length) lines.push(t('{n} 个需要处理的条目不会处理。', { n: list.length - items.length }));
+    }
+    if (!(await confirmDialog(t('彻底删除'), lines, t('彻底删除'), true))) return;
+    await runBatch('purge', items);
+  };
+
+  const clearTrash = async () => {
     const trashed = entries.filter((item) => item.state === 'trashed');
     const records = trashed.filter(indexOnly).length;
     const parts = [
@@ -1324,19 +2018,23 @@ async function trashPage(main) {
       records ? t('{n} 个删除本工具中保留的记录', { n: records }) : '',
     ].filter(Boolean).join(t('；'));
     if (!(await confirmDialog(t('清空回收区'), [t('回收区中的 {n} 个会话将被彻底删除，无法还原：{parts}。需要处理的条目会保留。', { n: trashed.length, parts })], t('清空回收区'), true))) return;
-    try {
-      const r = await api('/api/trash', { method: 'DELETE' });
-      toast(r.errors.length ? t('已彻底删除 {done} 个，{failed} 个失败：{error}', { done: r.purged, failed: r.errors.length, error: r.errors[0] }) : t('已彻底删除回收区中的 {n} 个会话', { n: r.purged }), r.errors.length > 0);
-      trashPage(main);
-    } catch (e) {
-      toast(e.message, true);
-    }
-  } }, t('清空回收区'));
+    // 与批量彻底删除相同：分批提交并显示进度，可以中途停止。
+    group.clear();
+    await runBatch('purge', trashed);
+  };
+
+  // 登记当前回收区页，会话页移入后的“撤销”在这里成功时据此刷新(页面已切换则不刷新)。
+  trashView = { epoch: routeSeq, reload: () => reload() };
+  renderChips();
+  render();
   main.replaceChildren(h('div', { class: 'page' },
     h('h1', { text: t('回收区') }),
     h('p', { class: 'lead', text: t('移入回收区的会话可以还原到原位置。彻底删除分两级：原始会话还在的，删除 agent 中的原始会话，本工具仍保留对话文字，可以搜索和查看；原始会话已不存在的，删除本工具中保留的记录。彻底删除后无法还原。') }),
-    h('div', { class: 'actions' }, clearAll),
-    entries.length ? h('div', { class: 'rows' }, ...rows) : h('div', { class: 'empty', text: t('回收区是空的。') }),
+    h('section', { class: 'searchbar trash-bar' },
+      h('div', { class: 'search-field' }, input),
+      h('div', { class: 'filters' }, chips, stateSel, sortSel, clearAll)),
+    results,
+    bar,
   ));
 }
 
@@ -1515,7 +2213,7 @@ const API_GROUPS = [
   [t('搜索与会话'), [
     {
       method: 'GET', path: '/api/sessions',
-      desc: t('搜索会话。有关键词时默认按相关度排序：命中位置为主(标题或别名 > 首条提问 > 你的输入 > AI 回复 > 其他内容)，最近更新的会话适当靠前；没有关键词时按最后更新时间倒序。返回 `{ total, items }`，items 中每条为 `{ meta, alias, status, snippet, match }`：meta 为会话信息；alias 为本工具中的别名，没有时为 `null`，显示时优先于 meta.title；status 为 `active`(原始会话存在)或 `missing`(原始会话已不存在，只能查看)；snippet 为命中摘要 `{ text, highlights }`，highlights 是按字符计的 `[起, 止)` 区间；match 为最好的命中位置：`title`、`first_prompt`、`user`、`assistant`、`other`，没有关键词时为 `null`。'),
+      desc: t('搜索会话。有关键词时默认按相关度排序：命中位置为主(标题或别名 > 首条提问 > 你的输入 > AI 回复 > 其他内容)，最近更新的会话适当靠前；没有关键词时按最后更新时间倒序。返回 `{ total, items }`，items 中每条为 `{ meta, alias, status, snippet, match, fingerprint }`：meta 为会话信息；alias 为本工具中的别名，没有时为 `null`，显示时优先于 meta.title；status 为 `active`(原始会话存在)或 `missing`(原始会话已不存在，只能查看)；snippet 为命中摘要 `{ text, highlights }`，highlights 是按字符计的 `[起, 止)` 区间；match 为最好的命中位置：`title`、`first_prompt`、`user`、`assistant`、`other`，没有关键词时为 `null`；fingerprint 为会话指纹，批量移入回收区(`/api/cleanup/apply`)时作为确认依据。'),
       params: [
         ['q', t('关键词，匹配标题和对话内容；多个关键词用空格分隔，用双引号括起来的算一个词，最多 200 个字符。为空时返回全部会话')],
         ['agents', t('只看这些 agent，逗号分隔，例如 `claude,codex`')],
@@ -1528,6 +2226,10 @@ const API_GROUPS = [
       ],
     },
     {
+      method: 'GET', path: '/api/sessions/matching',
+      desc: t('参数同上，但 sort、offset、limit 不起作用：总是按最后更新倒序列出全部符合条件的会话，最多 1000 个，不含摘要。返回 `{ total, items }`，total 为符合条件的总数，items 中每条为 `{ session, status, fingerprint, alias }`，适合批量操作前取回全部会话的 ID 与指纹。'),
+    },
+    {
       method: 'GET', path: '/api/sessions/{agent}/{id}',
       desc: t('会话详情：`session`(会话信息)、`alias`(别名，没有时为 `null`)、`status`、`fingerprint`(移入回收区时要用)、`completeness_label`(内容完整度)、`load_error`(读取原始会话失败的原因，此时使用索引中的正文)和 `messages`。messages 中每条为 `{ role, ts, blocks }`，role 为 `user`、`assistant` 或 `system`；blocks 中每块的 type 为 `text`、`thinking`、`tool_call` 或 `tool_result`，思考与工具内容超过 4096 字节时截断。'),
     },
@@ -1538,6 +2240,10 @@ const API_GROUPS = [
     {
       method: 'GET', path: '/api/sessions/{agent}/{id}/export',
       desc: t('以附件形式下载对话记录。参数 format 为 `md`(默认，Markdown)或 `json`。'),
+    },
+    {
+      method: 'POST', path: '/api/export', token: true,
+      desc: t('把多个会话导出为一个 zip，每个会话一个文件。请求体 `{ "items": [{ "agent", "native_id" }], "format": "md" }`，format 为 `md`(默认)或 `json`，最多 1000 个；回收区中和原始会话已不存在的会话也能导出。条目为空或超过 1000 个、格式不对时返回 400，agent 取值不对时返回 422，会话不存在时返回 404。'),
     },
     {
       method: 'POST', path: '/api/sessions/{agent}/{id}/handoff', token: true,
@@ -1560,9 +2266,10 @@ const API_GROUPS = [
     { method: 'GET', path: '/api/sync/status', desc: t('同步进度 `{ running, current, done, total, last }`，last 为各 agent 最近一次同步的结果。') },
   ]],
   [t('清理与回收区'), [
-    { method: 'POST', path: '/api/cleanup/preview', token: true, desc: t('按条件预览可清理的会话，最多 1000 条。请求体字段都可省略：`missing_only`(为 `true` 时只选原始会话已不存在、只在本工具中保留的会话，默认只选原始会话仍存在的)、`agents`、`empty_only`、`subagents_only`、`before`(只选这个毫秒时间之前更新的)、`cwd`。') },
+    { method: 'POST', path: '/api/cleanup/preview', token: true, desc: t('按条件预览可清理的会话，最多 1000 条。请求体字段都可省略：`missing_only`(为 `true` 时只选原始会话已不存在、只在本工具中保留的会话，默认只选原始会话仍存在的)、`agents`、`empty_only`、`subagents_only`、`before`(只选这个毫秒时间之前更新的)、`cwd`、`q`(关键词，规则同搜索)。') },
     { method: 'POST', path: '/api/cleanup/apply', token: true, desc: t('把预览中的会话移入回收区。请求体 `{ "items": [{ "agent", "native_id", "fingerprint" }] }`，返回每条的结果。') },
-    { method: 'GET', path: '/api/trash', desc: t('回收区中的条目；`steps` 为空表示移入时原始会话已不存在，彻底删除的是本工具中的记录。') },
+    { method: 'GET', path: '/api/trash', desc: t('回收区中的条目；`steps` 为空表示移入时原始会话已不存在，彻底删除的是本工具中的记录。每条另有 `message_count`、`updated_at`、`alias`，会话已不在索引中时为 `null`。') },
+    { method: 'POST', path: '/api/trash/batch', token: true, desc: t('批量还原、彻底删除或重试。请求体 `{ "action": "restore", "entries": ["条目 ID"] }`，action 为 `restore`、`purge` 或 `retry`；在后台逐条执行，返回 `[{ entry, error }]`，error 为 `null` 表示成功；还原后自动同步对应的 agent。entries 为空时返回 400，action 取值不对时返回 422。') },
     { method: 'POST', path: '/api/trash/{entry}/restore', token: true, desc: t('还原条目。会话原来的位置已有文件、条目当前不能还原时返回 409。') },
     { method: 'POST', path: '/api/trash/{entry}/retry', token: true, desc: t('重试需要处理的条目。') },
     { method: 'DELETE', path: '/api/trash/{entry}', token: true, desc: t('彻底删除条目，无法还原。原始会话还在时删除 agent 中的原始数据，本工具保留对话文字，会话变为 `missing`；移入时原始会话已不存在(条目的 `steps` 为空)时删除本工具中的记录。') },
@@ -1689,7 +2396,7 @@ function apiPage(main) {
       note(t('GET 请求直接调用，不需要令牌。')),
       note(t('POST、PUT、DELETE 请求要带请求头 `X-Agent-Session-Index-Token`。令牌每次启动服务都会变，写在首页的 `<meta name="agent-session-index-token" content="…">` 中：先请求首页取出令牌再调用；返回 403 说明服务重启过，重新取一次令牌即可。')),
       note(t('请求头 Host 只能是 `127.0.0.1:{port}` 或 `localhost:{port}`。浏览器以外的程序不要带 Origin 请求头，带了就必须是本服务的地址。', { port })),
-      note(t('请求体和响应都是 JSON(导出除外)。出错时返回 `{ "error": "说明" }`：400 参数不对，403 令牌或来源不对，404 会话或 agent 不存在，409 当前状态不允许(例如原始会话已不存在)，500 内部错误。')),
+      note(t('请求体和响应都是 JSON(导出除外)。出错时返回 `{ "error": "说明" }`：400 参数不对，403 令牌或来源不对，404 会话或 agent 不存在，409 当前状态不允许(例如原始会话已不存在)，500 内部错误。只有请求体无法解析(不是合法 JSON、缺少字段、有未知字段，或 agent、action 等取值不在可选范围内)时，由框架返回 400 或 422，响应正文是纯文本说明；其他参数校验错误仍返回上面的 JSON。带请求体的请求要带请求头 `Content-Type: application/json`，缺少时返回 415，响应正文同样是纯文本。')),
       note(t('会话由 agent 和 native_id 确定，agent 取值为 {ids}；native_id 放进路径时要做 URL 编码。时间都是毫秒时间戳。', {
         ids: Object.keys(AGENTS).map((id) => `\`${id}\``).join(t('、')),
       })),

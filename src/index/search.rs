@@ -14,6 +14,8 @@ pub const MAX_QUERY_CHARS: usize = 200;
 pub const DEFAULT_LIMIT: u32 = 50;
 /// 每页最多条数。
 pub const MAX_LIMIT: u32 = 200;
+/// “选择全部符合条件的”一次最多取回的会话数，与批量清理的上限相同。
+pub const MATCHING_LIMIT: u32 = 1000;
 /// 摘要中命中位置前后各保留的字符数。
 const SNIPPET_RADIUS: usize = 60;
 /// 回退到首条提问时保留的字符数。
@@ -150,6 +152,8 @@ pub struct SearchHit {
     pub matched: Option<MatchField>,
     /// 本工具中的别名。
     pub alias: Option<String>,
+    /// 会话指纹；批量移入回收区时作为用户确认时的版本。
+    pub fingerprint: String,
 }
 
 /// 一页搜索结果。
@@ -211,58 +215,70 @@ fn placeholders(n: usize) -> String {
     vec!["?"; n].join(", ")
 }
 
+/// 每个关键词一个条件(各词都要命中)：3 个字符及以上走 trigram FTS(并匹配别名)，短词走 LIKE。
+/// 会话搜索与批量清理共用，命中规则一致。
+fn keyword_conditions(terms: &[String], conds: &mut Vec<String>, params: &mut Vec<Value>) {
+    for term in terms {
+        if uses_fts(term) {
+            // 别名不在全文索引里，用 LIKE 匹配。
+            conds.push(
+                "(s.id IN (SELECT rowid FROM sessions_fts WHERE sessions_fts MATCH ?) \
+                 OR s.id IN (SELECT m.session_id FROM messages m WHERE m.id IN \
+                    (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)) \
+                 OR s.alias LIKE ? ESCAPE '\\')"
+                    .to_string(),
+            );
+            let lit = fts_literal(term);
+            params.push(Value::Text(lit.clone()));
+            params.push(Value::Text(lit));
+            params.push(Value::Text(like_pattern(term)));
+        } else {
+            conds.push(
+                "(s.title LIKE ? ESCAPE '\\' OR s.first_prompt LIKE ? ESCAPE '\\' OR s.alias LIKE ? ESCAPE '\\' \
+                 OR EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id AND m.text LIKE ? ESCAPE '\\'))"
+                    .to_string(),
+            );
+            let pat = like_pattern(term);
+            params.extend(std::iter::repeat_n(Value::Text(pat), 4));
+        }
+    }
+}
+
+/// 按搜索条件生成 `sessions s` 的 WHERE 子句与参数；`search` 与 `matching` 共用，命中判断一致。
+fn search_conditions(query: &SearchQuery, terms: &[String]) -> (String, Vec<Value>) {
+    let mut conds: Vec<String> = Vec::new();
+    let mut params: Vec<Value> = Vec::new();
+
+    if !query.statuses.is_empty() {
+        conds.push(format!("s.status IN ({})", placeholders(query.statuses.len())));
+        params.extend(query.statuses.iter().map(|s| Value::Text(s.clone())));
+    }
+    if !query.agents.is_empty() {
+        conds.push(format!("s.agent IN ({})", placeholders(query.agents.len())));
+        params.extend(query.agents.iter().map(|a| Value::Text(a.as_str().to_string())));
+    }
+    if let Some(cwd) = query.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        conds.push("s.cwd LIKE ? ESCAPE '\\'".to_string());
+        params.push(Value::Text(like_pattern(cwd)));
+    }
+    if let Some(days) = query.days {
+        conds.push("s.updated_at >= ?".to_string());
+        params.push(Value::Integer(now_ms() - i64::from(days) * 86_400_000));
+    }
+    if !query.include_subagents {
+        conds.push("s.is_subagent = 0".to_string());
+    }
+    keyword_conditions(terms, &mut conds, &mut params);
+    let where_sql = if conds.is_empty() { "1 = 1".to_string() } else { conds.join(" AND ") };
+    (where_sql, params)
+}
+
 impl Index {
     /// 按条件搜索会话并分页返回：没有关键词时按最后更新时间倒序；有关键词时按 `query.sort` 排序，
     /// 相关度 = 各词命中分之和 + 时间分。命中判断与总数不受排序方式影响。
     pub fn search(&self, query: &SearchQuery) -> Result<SearchPage> {
         let terms = parse_terms(&query.q);
-        let mut conds: Vec<String> = Vec::new();
-        let mut params: Vec<Value> = Vec::new();
-
-        if !query.statuses.is_empty() {
-            conds.push(format!("s.status IN ({})", placeholders(query.statuses.len())));
-            params.extend(query.statuses.iter().map(|s| Value::Text(s.clone())));
-        }
-        if !query.agents.is_empty() {
-            conds.push(format!("s.agent IN ({})", placeholders(query.agents.len())));
-            params.extend(query.agents.iter().map(|a| Value::Text(a.as_str().to_string())));
-        }
-        if let Some(cwd) = query.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-            conds.push("s.cwd LIKE ? ESCAPE '\\'".to_string());
-            params.push(Value::Text(like_pattern(cwd)));
-        }
-        if let Some(days) = query.days {
-            conds.push("s.updated_at >= ?".to_string());
-            params.push(Value::Integer(now_ms() - i64::from(days) * 86_400_000));
-        }
-        if !query.include_subagents {
-            conds.push("s.is_subagent = 0".to_string());
-        }
-        for term in &terms {
-            if uses_fts(term) {
-                // 别名不在全文索引里，用 LIKE 匹配。
-                conds.push(
-                    "(s.id IN (SELECT rowid FROM sessions_fts WHERE sessions_fts MATCH ?) \
-                     OR s.id IN (SELECT m.session_id FROM messages m WHERE m.id IN \
-                        (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)) \
-                     OR s.alias LIKE ? ESCAPE '\\')"
-                        .to_string(),
-                );
-                let lit = fts_literal(term);
-                params.push(Value::Text(lit.clone()));
-                params.push(Value::Text(lit));
-                params.push(Value::Text(like_pattern(term)));
-            } else {
-                conds.push(
-                    "(s.title LIKE ? ESCAPE '\\' OR s.first_prompt LIKE ? ESCAPE '\\' OR s.alias LIKE ? ESCAPE '\\' \
-                     OR EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id AND m.text LIKE ? ESCAPE '\\'))"
-                        .to_string(),
-                );
-                let pat = like_pattern(term);
-                params.extend(std::iter::repeat_n(Value::Text(pat), 4));
-            }
-        }
-        let where_sql = if conds.is_empty() { "1 = 1".to_string() } else { conds.join(" AND ") };
+        let (where_sql, params) = search_conditions(query, &terms);
         let conn = self.conn();
         let limit = query.limit.clamp(1, MAX_LIMIT);
         // 计数、排序候选、当页会话与摘要分几条语句读取，放在同一个读事务里，看到的是同一份索引快照；
@@ -290,7 +306,7 @@ impl Index {
             for row in rows {
                 let (session, row_id) = row?;
                 let snippet = self.snippet_for(row_id, &terms, &session.meta.first_prompt)?;
-                items.push(SearchHit { meta: session.meta, status: session.status, snippet, matched: None, alias: session.alias });
+                items.push(SearchHit { meta: session.meta, status: session.status, snippet, matched: None, alias: session.alias, fingerprint: session.fingerprint });
             }
             return Ok(SearchPage { total: total as u64, items });
         }
@@ -331,9 +347,37 @@ impl Index {
         for &(_, _, id, best) in ranked.iter().skip(query.offset as usize).take(limit as usize) {
             let session = conn.query_row(&format!("SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.id = ?"), [id], indexed_session_from_row)?;
             let snippet = self.snippet_for(id, &terms, &session.meta.first_prompt)?;
-            items.push(SearchHit { meta: session.meta, status: session.status, snippet, matched: Some(best), alias: session.alias });
+            items.push(SearchHit {
+                meta: session.meta,
+                status: session.status,
+                snippet,
+                matched: Some(best),
+                alias: session.alias,
+                fingerprint: session.fingerprint,
+            });
         }
         Ok(SearchPage { total: ranked.len() as u64, items })
+    }
+
+    /// 按与 `search` 相同的条件列出全部命中的会话(忽略排序与分页)，按最后更新倒序，
+    /// 返回 (总数, 最多 `MATCHING_LIMIT` 个会话)。用于“选择全部符合条件的”，不生成摘要。
+    pub fn matching(&self, query: &SearchQuery) -> Result<(u64, Vec<super::IndexedSession>)> {
+        let terms = parse_terms(&query.q);
+        let (where_sql, params) = search_conditions(query, &terms);
+        let conn = self.conn();
+        // 计数与列表在同一个只读事务中读取，看到同一份索引快照。
+        let _snapshot = conn.unchecked_transaction()?;
+        let total: i64 =
+            conn.query_row(&format!("SELECT count(*) FROM sessions s WHERE {where_sql}"), rusqlite::params_from_iter(params.iter()), |r| r.get(0))?;
+        let mut list_params = params;
+        list_params.push(Value::Integer(i64::from(MATCHING_LIMIT)));
+        let sql = format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions s WHERE {where_sql}
+             ORDER BY s.updated_at IS NULL, s.updated_at DESC, s.id DESC LIMIT ?"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let items = stmt.query_map(rusqlite::params_from_iter(list_params.iter()), indexed_session_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((total as u64, items))
     }
 
     /// 取命中的正文生成摘要：先找用户输入，其次 AI 回复，再次系统消息，同类取最早一条；
@@ -417,6 +461,8 @@ pub struct CleanupFilter {
     /// 只选更新时间早于该毫秒时间的会话。
     pub before: Option<i64>,
     pub cwd: Option<String>,
+    /// 关键词，规则同会话搜索(标题、别名、对话内容)；为空时不筛选。
+    pub q: Option<String>,
 }
 
 /// 批量清理预览最多返回的条数。
@@ -451,6 +497,9 @@ impl Index {
         if let Some(cwd) = filter.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
             conds.push("s.cwd LIKE ? ESCAPE '\\'".to_string());
             params.push(Value::Text(like_pattern(cwd)));
+        }
+        if let Some(q) = filter.q.as_deref() {
+            keyword_conditions(&parse_terms(q), &mut conds, &mut params);
         }
         let where_sql = conds.join(" AND ");
         let total: i64 = self.conn().query_row(
@@ -845,5 +894,56 @@ mod tests {
         seed(&mut index);
         let long = "a".repeat(10_000);
         assert!(index.search(&q(&long)).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn search_hits_carry_fingerprint() {
+        let (_dir, mut index) = temp_index();
+        seed(&mut index);
+        let page = index.search(&SearchQuery::default()).unwrap();
+        assert_eq!(page.items[0].fingerprint, "fp-c1");
+        assert_eq!(index.search(&q("会话管理")).unwrap().items[0].fingerprint, "fp-c1");
+    }
+
+    #[test]
+    fn matching_caps_at_limit_and_reports_total() {
+        let (_dir, mut index) = temp_index();
+        let recs: Vec<SessionRecord> = (0..=MATCHING_LIMIT)
+            .map(|i| {
+                let mut r = record(Agent::Claude, &format!("s{i}"), "批量", &["提问"]);
+                r.meta.updated_at = Some(1_000 + i64::from(i));
+                r
+            })
+            .collect();
+        index.upsert_sessions(&recs).unwrap();
+        let (total, items) = index.matching(&SearchQuery::default()).unwrap();
+        assert_eq!(total, u64::from(MATCHING_LIMIT) + 1);
+        assert_eq!(items.len(), MATCHING_LIMIT as usize);
+        assert!(items[0].meta.updated_at > items[1].meta.updated_at, "按最后更新倒序");
+    }
+
+    #[test]
+    fn matching_uses_same_conditions_as_search() {
+        let (_dir, mut index) = temp_index();
+        seed(&mut index);
+        let query = q("rust");
+        let (total, items) = index.matching(&query).unwrap();
+        assert_eq!(total, index.search(&query).unwrap().total);
+        assert_eq!(total, 2);
+        assert_eq!(items.iter().map(|s| s.meta.native_id.as_str()).collect::<Vec<_>>(), ["x1", "g1"]);
+    }
+
+    #[test]
+    fn cleanup_candidates_filter_by_keyword() {
+        let (_dir, mut index) = temp_index();
+        seed(&mut index);
+        let rust = CleanupFilter { q: Some("rust".into()), ..CleanupFilter::default() };
+        let (total, items) = index.cleanup_candidates(&rust).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(items.iter().map(|s| s.meta.native_id.as_str()).collect::<Vec<_>>(), ["g1", "x1"], "按最后更新从早到晚");
+        let none = CleanupFilter { q: Some("不存在的词".into()), ..CleanupFilter::default() };
+        assert_eq!(index.cleanup_candidates(&none).unwrap().0, 0);
+        let blank = CleanupFilter { q: Some("  ".into()), ..CleanupFilter::default() };
+        assert_eq!(index.cleanup_candidates(&blank).unwrap().0, 3, "空关键词不筛选");
     }
 }

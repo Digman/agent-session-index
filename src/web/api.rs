@@ -16,13 +16,13 @@ use crate::config::{Config, Language, MAX_SYNC_INTERVAL_MINUTES, Terminal, Theme
 use crate::error::{Conflict, conflict};
 use crate::i18n::tr;
 use crate::t;
-use crate::index::search::{CleanupFilter, SearchQuery, SearchSort};
+use crate::index::search::{CleanupFilter, MATCHING_LIMIT, SearchQuery, SearchSort};
 use crate::index::{IndexedSession, Index, STATUS_ACTIVE, STATUS_MISSING, STATUS_TRASHED};
 use crate::launch::gemini::{GeminiEnv, gemini_launch_plan, retention_disabled};
 use crate::launch::terminal::{app_dirs, find_cmux, run_invocation, terminal_invocation, terminal_problem};
 use crate::launch::{LaunchPlan, PreparedLaunch, prepare, resolve_launch};
 use crate::model::{Agent, Block, Message};
-use crate::render::{Completeness, TOOL_LIMIT_BYTES, handoff_prompt, render_json, render_markdown, write_handoff};
+use crate::render::{Completeness, TOOL_LIMIT_BYTES, export_file_name, export_zip, handoff_prompt, render_json, render_markdown, write_handoff};
 use crate::sources::{Source, source_for};
 use crate::trash;
 
@@ -90,10 +90,11 @@ fn deletable(agent: Agent) -> bool {
     agent.spec().deletable
 }
 
-/// 读取会话的完整对话：原始数据可读时实时解析，否则退回索引中的正文。
+/// 读取会话的完整对话：原始数据可读时实时解析，否则退回索引中的正文；回收区中的会话直接用索引中的正文。
 fn read_messages(state: &AppState, session: &IndexedSession) -> Result<(Vec<Message>, Option<String>), ApiError> {
     let index = open_index(state)?;
-    if session.status == STATUS_MISSING {
+    // 原始会话已不存在或已移入回收区(原始文件不在原位置)时，直接使用索引中的正文。
+    if session.status == STATUS_MISSING || session.status == STATUS_TRASHED {
         return Ok((index.indexed_messages(session.meta.agent, &session.meta.native_id)?, None));
     }
     match source(state, session.meta.agent)?.load(&session.stub()) {
@@ -225,8 +226,8 @@ fn split_list(s: &str) -> impl Iterator<Item = &str> {
     s.split(',').map(str::trim).filter(|x| !x.is_empty())
 }
 
-/// `GET /api/sessions`：按关键词与过滤条件分页搜索；agents 或 sort 含未知值时返回 400。
-pub async fn search(State(state): State<AppState>, Query(p): Query<SearchParams>) -> ApiResult<Value> {
+/// 把搜索参数转成搜索条件；agents 或 sort 含未知值时返回 400。
+fn search_query(p: SearchParams) -> Result<SearchQuery, ApiError> {
     let sort = match p.sort.as_deref() {
         None | Some("relevance") => SearchSort::Relevance,
         Some("updated") => SearchSort::Updated,
@@ -244,7 +245,28 @@ pub async fn search(State(state): State<AppState>, Query(p): Query<SearchParams>
     if let Some(limit) = p.limit {
         query.limit = limit;
     }
+    Ok(query)
+}
+
+/// `GET /api/sessions`：按关键词与过滤条件分页搜索；agents 或 sort 含未知值时返回 400。
+pub async fn search(State(state): State<AppState>, Query(p): Query<SearchParams>) -> ApiResult<Value> {
+    let query = search_query(p)?;
     blocking(move || Ok(Json(json!(open_index(&state)?.search(&query)?)))).await
+}
+
+/// `GET /api/sessions/matching`：参数同搜索，按最后更新倒序列出全部命中的会话(最多 1000 个)，
+/// 每项 `{ session, status, fingerprint, alias }`，不含摘要；供“选择全部符合条件的”使用。
+pub async fn matching(State(state): State<AppState>, Query(p): Query<SearchParams>) -> ApiResult<Value> {
+    let query = search_query(p)?;
+    blocking(move || {
+        let (total, items) = open_index(&state)?.matching(&query)?;
+        let items: Vec<Value> = items
+            .into_iter()
+            .map(|s| json!({ "session": s.meta, "status": s.status, "fingerprint": s.fingerprint, "alias": s.alias }))
+            .collect();
+        Ok(Json(json!({ "total": total, "items": items })))
+    })
+    .await
 }
 
 /// 截断工具块与思考块，避免详情响应过大；正文不截断。
@@ -511,18 +533,95 @@ pub async fn export(
     Query(p): Query<ExportParams>,
 ) -> Result<Response, ApiError> {
     let agent = parse_agent(&agent)?;
+    let format = export_format(&p.format)?;
     blocking(move || {
         let session = find_session(&state, agent, &id)?;
-        let (messages, _) = read_messages(&state, &session)?;
-        let completeness = Completeness::of(&session.meta, &session.status);
+        let body = export_body(&state, &session, format)?;
         let short: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
-        let (body, mime, ext) = match p.format.as_str() {
-            "json" => (serde_json::to_string_pretty(&render_json(&session.meta, &messages)).map_err(anyhow::Error::from)?, "application/json; charset=utf-8", "json"),
-            "" | "md" => (render_markdown(&session.meta, &messages, completeness, TOOL_LIMIT_BYTES), "text/markdown; charset=utf-8", "md"),
-            other => return Err(ApiError::bad_request(t!("不支持的导出格式：{}", "Unsupported export format: {}", other))),
-        };
-        let disposition = format!("attachment; filename=\"{}-{short}.{ext}\"", agent.as_str());
-        Ok(([(header::CONTENT_TYPE, mime.to_string()), (header::CONTENT_DISPOSITION, disposition)], body).into_response())
+        let disposition = format!("attachment; filename=\"{}-{short}.{}\"", agent.as_str(), format.ext());
+        Ok(([(header::CONTENT_TYPE, format.mime().to_string()), (header::CONTENT_DISPOSITION, disposition)], body).into_response())
+    })
+    .await
+}
+
+/// 导出格式。
+#[derive(Clone, Copy)]
+enum ExportFormat {
+    Markdown,
+    Json,
+}
+
+impl ExportFormat {
+    fn ext(self) -> &'static str {
+        match self {
+            ExportFormat::Markdown => "md",
+            ExportFormat::Json => "json",
+        }
+    }
+
+    fn mime(self) -> &'static str {
+        match self {
+            ExportFormat::Markdown => "text/markdown; charset=utf-8",
+            ExportFormat::Json => "application/json; charset=utf-8",
+        }
+    }
+}
+
+/// 解析导出格式：`md`(默认，可省略)或 `json`，其他返回 400。
+fn export_format(format: &str) -> Result<ExportFormat, ApiError> {
+    match format {
+        "" | "md" => Ok(ExportFormat::Markdown),
+        "json" => Ok(ExportFormat::Json),
+        other => Err(ApiError::bad_request(t!("不支持的导出格式：{}", "Unsupported export format: {}", other))),
+    }
+}
+
+/// 按格式生成单个会话的导出正文。
+fn export_body(state: &AppState, session: &IndexedSession, format: ExportFormat) -> Result<String, ApiError> {
+    let (messages, _) = read_messages(state, session)?;
+    Ok(match format {
+        ExportFormat::Json => serde_json::to_string_pretty(&render_json(&session.meta, &messages)).map_err(anyhow::Error::from)?,
+        ExportFormat::Markdown => render_markdown(&session.meta, &messages, Completeness::of(&session.meta, &session.status), TOOL_LIMIT_BYTES),
+    })
+}
+
+/// 批量导出中的一个会话。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportItem {
+    agent: Agent,
+    native_id: String,
+}
+
+/// `POST /api/export` 的请求体；`format` 为 `md`(默认)或 `json`。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportBatch {
+    items: Vec<ExportItem>,
+    #[serde(default)]
+    format: String,
+}
+
+/// `POST /api/export`：把多个会话导出为一个 zip，每个会话一个文件(含回收区中和原始会话已不存在的)。
+/// 条目为空或超过 1000 个、格式未知时返回 400，会话不存在时返回 404。
+pub async fn export_batch(State(state): State<AppState>, Json(body): Json<ExportBatch>) -> Result<Response, ApiError> {
+    let format = export_format(&body.format)?;
+    if body.items.is_empty() {
+        return Err(ApiError::bad_request(tr("没有要导出的会话", "No sessions to export")));
+    }
+    if body.items.len() > MATCHING_LIMIT as usize {
+        return Err(ApiError::bad_request(t!("一次最多导出 {} 个会话", "You can export at most {} sessions at a time", MATCHING_LIMIT)));
+    }
+    blocking(move || {
+        let mut files = Vec::with_capacity(body.items.len());
+        for item in &body.items {
+            let session = find_session(&state, item.agent, &item.native_id)?;
+            let title = session.alias.clone().unwrap_or_else(|| session.meta.title.clone());
+            files.push((export_file_name(item.agent, &item.native_id, &title, format.ext()), export_body(&state, &session, format)?));
+        }
+        let zip = export_zip(&files)?;
+        let disposition = format!("attachment; filename=\"agent-sessions-{}.zip\"", chrono::Local::now().format("%Y%m%d-%H%M"));
+        Ok(([(header::CONTENT_TYPE, "application/zip".to_string()), (header::CONTENT_DISPOSITION, disposition)], zip).into_response())
     })
     .await
 }
@@ -625,22 +724,78 @@ pub async fn cleanup_apply(State(state): State<AppState>, Json(body): Json<Clean
     .await
 }
 
-/// `GET /api/trash`：回收区条目，附带清单中的错误与步骤状态。
+/// `GET /api/trash`：回收区条目，附带清单中的错误与步骤状态，以及会话的记录数、最后更新时间与别名
+/// (会话已不在索引中时为 null)。
 pub async fn trash_list(State(state): State<AppState>) -> ApiResult<Value> {
     blocking(move || {
-        let rows = open_index(&state)?.trash_entries()?;
+        let index = open_index(&state)?;
+        let rows = index.trash_entries()?;
         let trash_dir = state.0.paths.trash_dir();
-        let out: Vec<Value> = rows
-            .into_iter()
-            .map(|r| {
-                let manifest = trash::read_manifest(&trash_dir.join(&r.id)).ok();
-                let mut v = json!(r);
-                v["error"] = json!(manifest.as_ref().and_then(|m| m.error.clone()));
-                v["steps"] = json!(manifest.map(|m| m.steps).unwrap_or_default());
-                v
-            })
-            .collect();
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let manifest = trash::read_manifest(&trash_dir.join(&r.id)).ok();
+            let session = index.get_session(r.agent, &r.native_id)?;
+            let mut v = json!(r);
+            v["error"] = json!(manifest.as_ref().and_then(|m| m.error.clone()));
+            v["steps"] = json!(manifest.map(|m| m.steps).unwrap_or_default());
+            v["message_count"] = json!(session.as_ref().map(|s| s.meta.message_count));
+            v["updated_at"] = json!(session.as_ref().and_then(|s| s.meta.updated_at));
+            v["alias"] = json!(session.and_then(|s| s.alias));
+            out.push(v);
+        }
         Ok(Json(Value::Array(out)))
+    })
+    .await
+}
+
+/// 回收区批量操作。
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum TrashAction {
+    Restore,
+    Purge,
+    Retry,
+}
+
+/// `POST /api/trash/batch` 的请求体。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrashBatch {
+    action: TrashAction,
+    entries: Vec<String>,
+}
+
+/// `POST /api/trash/batch`：在后台队列中逐条还原、彻底删除或重试，返回每条的结果 `[{ entry, error }]`；
+/// 还原成功的会话按 agent 各排队同步一次。entries 为空时返回 400。
+pub async fn trash_batch(State(state): State<AppState>, Json(body): Json<TrashBatch>) -> ApiResult<Value> {
+    if body.entries.is_empty() {
+        return Err(ApiError::bad_request(tr("没有选中回收区中的会话", "No sessions in the trash are selected")));
+    }
+    let worker = state.worker();
+    blocking(move || {
+        let action = body.action;
+        let (results, restored) = worker.run(move |ctx| {
+            let mut restored = std::collections::BTreeSet::new();
+            let results: Vec<Value> = body
+                .entries
+                .into_iter()
+                .map(|entry| {
+                    let outcome = match action {
+                        TrashAction::Restore => trash::restore(ctx, &entry).map(|agent| {
+                            restored.insert(agent);
+                        }),
+                        TrashAction::Purge => trash::purge(ctx, &entry),
+                        TrashAction::Retry => trash::retry(ctx, &entry),
+                    };
+                    json!({ "entry": entry, "error": outcome.err().map(|e| format!("{e:#}")) })
+                })
+                .collect();
+            (results, restored)
+        })?;
+        for agent in restored {
+            worker.enqueue_sync(Some(agent));
+        }
+        Ok(Json(Value::Array(results)))
     })
     .await
 }

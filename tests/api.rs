@@ -96,6 +96,22 @@ impl App {
         (s, b)
     }
 
+    /// 与 `send` 相同的请求，返回原始字节(用于 zip 等非 JSON 响应)。
+    async fn send_bytes(&self, method: &str, uri: &str, body: Value) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, HOST)
+            .header("x-agent-session-index-token", TOKEN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = self.router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        (status, headers, resp.into_body().collect().await.unwrap().to_bytes().to_vec())
+    }
+
     /// 模拟重启服务：沿用同一数据目录，用改过的夹具配置新建状态，并等后台启动任务跑完。
     async fn restart(&self, tweak: impl FnOnce(&mut Config)) -> App {
         let mut config = fixture_config(&self.root);
@@ -305,6 +321,61 @@ async fn alias_set_clear_and_validate() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     let (s, _) = a.send("PUT", uri, json!({"alias": "x", "title": "y"})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn search_items_and_matching_carry_fingerprint() {
+    let a = app();
+    a.import("claude").await;
+    let (_, d) = a.get("/api/sessions/claude/c-111").await;
+    let (_, page) = a.get("/api/sessions?q=%E5%9B%9E%E8%B0%83").await;
+    assert_eq!(page["items"][0]["fingerprint"], d["fingerprint"]);
+    let (s, m) = a.get("/api/sessions/matching?q=%E5%9B%9E%E8%B0%83").await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    assert_eq!(m["total"], 1);
+    assert_eq!(m["items"][0]["session"]["native_id"], "c-111");
+    assert_eq!(m["items"][0]["fingerprint"], d["fingerprint"]);
+    assert!(m["items"][0].get("snippet").is_none());
+}
+
+#[tokio::test]
+async fn export_batch_returns_zip_with_one_file_per_session() {
+    let a = app();
+    a.import("claude").await;
+    a.import("gemini").await;
+    let body = json!({"items": [{"agent":"claude","native_id":"c-111"},
+                                {"agent":"gemini","native_id":"44444444-4444-4444-8444-444444444444"}], "format":"md"});
+    let (s, headers, bytes) = a.send_bytes("POST", "/api/export", body).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+    assert_eq!(headers[header::CONTENT_TYPE], "application/zip");
+    assert!(headers[header::CONTENT_DISPOSITION].to_str().unwrap().contains("agent-sessions-"));
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    assert_eq!(zip.len(), 2);
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut zip.by_index(0).unwrap(), &mut text).unwrap();
+    assert!(text.contains("排查支付回调超时的问题"));
+}
+
+#[tokio::test]
+async fn export_batch_rejects_empty_too_many_and_unknown_format() {
+    let a = app();
+    assert_eq!(a.send("POST", "/api/export", json!({"items": []})).await.0, StatusCode::BAD_REQUEST);
+    let many: Vec<Value> = (0..1001).map(|i| json!({"agent":"claude","native_id":format!("x{i}")})).collect();
+    assert_eq!(a.send("POST", "/api/export", json!({"items": many})).await.0, StatusCode::BAD_REQUEST);
+    let one = json!({"items": [{"agent":"claude","native_id":"c-111"}], "format":"pdf"});
+    assert_eq!(a.send("POST", "/api/export", one).await.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn export_batch_includes_trashed_session() {
+    let a = app();
+    a.import("claude").await;
+    let (_, d) = a.get("/api/sessions/claude/c-111").await;
+    a.send("POST", "/api/sessions/claude/c-111/trash", json!({"fingerprint": d["fingerprint"]})).await;
+    let (s, _, bytes) =
+        a.send_bytes("POST", "/api/export", json!({"items": [{"agent":"claude","native_id":"c-111"}], "format":"json"})).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+    assert_eq!(zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -561,6 +632,61 @@ async fn trash_restore_via_api() {
     let (s, _) = a.send("POST", &format!("/api/trash/{entry}/restore"), json!({})).await;
     assert_eq!(s, StatusCode::OK);
     assert!(Path::new(&a.root.join("claude/projects/-work/c-111.jsonl")).exists());
+}
+
+#[tokio::test]
+async fn trash_batch_reports_per_entry_results() {
+    let a = app();
+    a.import("claude").await;
+    let (_, d) = a.get("/api/sessions/claude/c-111").await;
+    a.send("POST", "/api/sessions/claude/c-111/trash", json!({"fingerprint": d["fingerprint"]})).await;
+    let (_, list) = a.get("/api/trash").await;
+    assert_eq!(list[0]["message_count"], 1);
+    let entry = list[0]["id"].as_str().unwrap().to_string();
+    let (s, r) = a.send("POST", "/api/trash/batch", json!({"action":"restore","entries":[entry, "no-such-entry"]})).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert!(r[0]["error"].is_null(), "{r}");
+    assert!(r[1]["error"].is_string(), "{r}");
+    assert!(a.root.join("claude/projects/-work/c-111.jsonl").exists());
+    assert_eq!(a.send("POST", "/api/trash/batch", json!({"action":"purge","entries":[]})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(a.send("POST", "/api/trash/batch", json!({"action":"burn","entries":["x"]})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn cleanup_apply_reports_stale_fingerprint_per_item() {
+    let a = app();
+    a.import("claude").await;
+    a.import("gemini").await;
+    let (_, d) = a.get("/api/sessions/claude/c-111").await;
+    let items = json!({"items": [
+        {"agent":"claude","native_id":"c-111","fingerprint": d["fingerprint"]},
+        {"agent":"gemini","native_id":"44444444-4444-4444-8444-444444444444","fingerprint":"stale"}]});
+    let (s, r) = a.send("POST", "/api/cleanup/apply", items).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert!(r[0]["error"].is_null(), "{r}");
+    assert!(r[1]["error"].is_string(), "{r}");
+}
+
+#[tokio::test]
+async fn trashed_session_detail_uses_indexed_text_without_error() {
+    let a = app();
+    a.import("claude").await;
+    let (_, d) = a.get("/api/sessions/claude/c-111").await;
+    a.send("POST", "/api/sessions/claude/c-111/trash", json!({"fingerprint": d["fingerprint"]})).await;
+    let (s, d) = a.get("/api/sessions/claude/c-111").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(d["status"], "trashed");
+    assert!(d["load_error"].is_null(), "{}", d["load_error"]);
+    assert_eq!(d["completeness_label"], "仅索引正文", "回收区中的会话只显示索引正文，不能标为完整");
+    assert!(d["messages"][0]["blocks"][0]["text"].as_str().unwrap().contains("排查支付回调超时的问题"));
+}
+
+#[tokio::test]
+async fn cleanup_preview_filters_by_keyword() {
+    let a = app();
+    a.import("claude").await;
+    assert_eq!(a.send("POST", "/api/cleanup/preview", json!({"q": "回调"})).await.1["total"], 1);
+    assert_eq!(a.send("POST", "/api/cleanup/preview", json!({"q": "不存在的词"})).await.1["total"], 0);
 }
 
 #[tokio::test]

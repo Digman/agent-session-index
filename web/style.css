@@ -181,6 +181,21 @@ main { padding: 22px var(--gutter) 38px; }
 .filters input::placeholder, .field input::placeholder, .cmd-input::placeholder { color: var(--muted); }
 select.btn { padding: 0 8px; cursor: pointer; }
 input[type="checkbox"] { width: 15px; height: 15px; margin: 0; }
+/* 批量勾选框：平时浅灰描边，不抢列表的阅读；勾选后墨蓝实底，与“正在查看”的行底色和日期刻度区分 */
+input.pick {
+  appearance: none; display: inline-grid; place-content: center; flex: none; width: 15px; height: 15px; margin: 0;
+  border: 1px solid var(--line-strong); border-radius: 3px; background: var(--panel); cursor: pointer;
+  transition: background-color 120ms var(--ease), border-color 120ms var(--ease);
+}
+input.pick:hover { border-color: var(--field); }
+input.pick::after {
+  content: ""; width: 8px; height: 4px; border: solid var(--accent-ink); border-width: 0 0 2px 2px;
+  transform: translateY(-1px) rotate(-45deg); opacity: 0;
+}
+input.pick:checked, input.pick:indeterminate { background: var(--accent); border-color: var(--accent); }
+input.pick:checked::after { opacity: 1; }
+input.pick:indeterminate::after { width: 7px; height: 0; border-width: 0 0 2px; transform: none; opacity: 1; }
+input.pick:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 
 /* ---- 筛选小标签 ---- */
 .chips { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -212,14 +227,39 @@ main.fill { display: flex; flex-direction: column; height: calc(100vh - var(--ba
 main.fill .split { flex: 1; min-height: 0; }
 .pane { display: flex; min-height: 0; min-width: 0; background: var(--panel); }
 .list-pane {
-  --date-column: 84px;
+  /* 日期列左侧放批量勾选框，右侧是日期刻度 */
+  --date-column: 96px;
   flex-direction: column; background: var(--paper); border-right: 1px solid var(--line-strong);
 }
 .detail-pane > .empty { flex: 1; align-self: center; }
 .results-head {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 37px;
-  padding: 4px 14px 4px var(--gutter); color: var(--muted); border-bottom: 1px solid var(--line-strong);
+  display: grid; grid-template-columns: var(--date-column) minmax(0, 1fr); align-items: center; min-height: 37px;
+  padding: 4px 14px 4px 0; color: var(--muted); border-bottom: 1px solid var(--line-strong);
   font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums;
+}
+/* 全选框与每行的勾选框同列；计数、选择栏与行标题左对齐 */
+.head-pick { display: flex; align-items: center; padding-left: 10px; }
+.head-main { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; padding-left: 14px; }
+.select-bar { display: flex; flex: 1; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.picked-count { color: var(--ink); white-space: nowrap; }
+.bar-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
+button.btn.sm { min-height: 26px; padding: 0 8px; font-size: 12px; }
+.select-toggle { display: none; font-size: 12px; font-weight: 500; }
+/* 导出菜单：弹出层显示在顶层，位置由脚本按按钮定位 */
+.menu[popover] {
+  position: fixed; inset: auto; margin: 0; min-width: 132px; padding: 4px;
+  border: 1px solid var(--line-strong); border-radius: var(--radius-m); background: var(--panel); color: var(--ink);
+  box-shadow: var(--pop-shadow);
+}
+.menu button {
+  display: block; width: 100%; padding: 6px 10px; border: 0; border-radius: var(--radius-s);
+  background: none; color: inherit; font: inherit; font-size: 13px; text-align: left; cursor: pointer;
+}
+.menu button:hover, .menu button:focus-visible { background: var(--hover); outline: none; }
+.select-all-note {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px;
+  padding: 6px 14px 6px calc(var(--date-column) + 14px); border-bottom: 1px solid var(--line);
+  background: var(--soft); color: var(--muted); font-size: 12.5px;
 }
 /* 结果头里的排序选择：比筛选栏的控件矮，结果头的高度在显示与隐藏它时保持不变 */
 .results-sort {
@@ -247,6 +287,7 @@ main.fill .split { flex: 1; min-height: 0; }
 }
 .result[aria-selected="true"] .result-date::after { width: 9px; height: 9px; top: 14px; right: -5px; background: var(--accent); }
 .date-scale { display: grid; gap: 2px; white-space: nowrap; }
+.result-date .pick { position: absolute; left: 10px; top: 11px; }
 .date-day { font-size: 12px; font-weight: 650; color: var(--ink); }
 .result[aria-selected="true"] .date-hour { color: var(--accent); font-weight: 650; }
 .result-copy { min-width: 0; padding: 8px 14px; }
@@ -255,7 +296,7 @@ main.fill .split { flex: 1; min-height: 0; }
 .result .meta .agent, .detail-meta .agent { display: inline-flex; align-items: center; gap: 5px; }
 .result .meta .sid {
   font-family: var(--mono); font-size: 12px; color: var(--muted); padding: 0 4px; border: 1px solid var(--line); border-radius: var(--radius-s);
-  background: none; cursor: copy;
+  background: none; cursor: pointer;
 }
 .result .meta .sid:hover { color: var(--ink); border-color: var(--line-strong); }
 .detail-meta .sid-full { font-size: 12.5px; overflow-wrap: anywhere; }
@@ -357,6 +398,7 @@ button.btn.back { display: none; }
 .icon-btn:hover:not(:disabled) { color: var(--ink); background: var(--hover); }
 .icon-btn:active:not(:disabled) { transform: scale(0.94); }
 .icon-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.i-close { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round'%3E%3Cpath d='m4.5 4.5 7 7m0-7-7 7'/%3E%3C/svg%3E"); }
 .i-up { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4 10 4-4 4 4'/%3E%3C/svg%3E"); }
 .i-down { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E"); }
 .i-top { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 3h9M4.5 10 8 6.5l3.5 3.5M8 6.5V14'/%3E%3C/svg%3E"); }
@@ -501,6 +543,25 @@ button.btn.back { display: none; }
 .cleanup-table td.nowrap .agent-icon { margin-right: 2px; }
 .cleanup-table a { color: inherit; text-decoration: none; }
 .cleanup-table a:hover { color: var(--accent); text-decoration: underline; }
+/* 回收区：搜索与筛选沿用会话页的搜索栏控件，放在页面里不加底色条 */
+.page .trash-bar { padding: 0; margin: 0 0 14px; background: none; border: 0; }
+.trash-bar .filters .push { margin-left: auto; }
+.trash-table td { vertical-align: top; }
+/* 改关键词后、新结果显示前，旧结果变灰且不可操作 */
+.trash-results { transition: opacity 150ms var(--ease); }
+.trash-results.stale { opacity: 0.45; }
+/* 会话列表批量操作进行中 */
+.results.busy { opacity: 0.45; transition: opacity 150ms var(--ease); }
+/* 批量操作进度：文字、进度条与停止按钮，放在操作栏或选择栏中 */
+.batch-progress { display: flex; flex: 1; align-items: center; gap: 10px; min-width: 0; color: var(--ink); font-size: 13px; font-weight: 500; }
+.batch-progress .batch-text { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.batch-progress progress { flex: 1; min-width: 60px; max-width: 320px; height: 6px; accent-color: var(--accent); }
+.trash-title { display: flex; align-items: baseline; gap: 6px; }
+.trash-table .snippet { margin-top: 3px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.trash-table .hint + .hint { margin-top: 1px; }
+.trash-table .error { margin-top: 3px; }
+.trash-table .row-actions { text-align: right; }
+.trash-table .row-actions .btn + .btn { margin-left: 6px; }
 .preview { transition: opacity 200ms var(--ease); }
 .preview.stale { opacity: 0.45; }
 /* 批量操作栏贴在窗口底部，长列表滚到哪都能看到已选数量和按钮 */
@@ -580,6 +641,17 @@ dialog .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; mar
 .toast.error { background: var(--danger-fill); color: #fff; }
 
 @media (max-width: 900px) {
+  /* 清理与回收区表格：每行改为两行，第一行勾选框和会话，Agent、时间、记录数与操作排到第二行 */
+  .cleanup-table, .cleanup-table thead, .cleanup-table tbody { display: block; }
+  .cleanup-table tr { display: flex; flex-wrap: wrap; align-items: baseline; border-bottom: 1px solid var(--line); }
+  .cleanup-table tr:last-child { border-bottom: 0; }
+  table.plain.cleanup-table :is(th, td) { display: block; border-bottom: 0; }
+  table.plain.cleanup-table th:nth-child(n+3) { display: none; }
+  .cleanup-table .check-cell { flex: 0 0 40px; }
+  .cleanup-table :is(th, td):nth-child(2) { flex: 1 0 calc(100% - 40px); min-width: 0; }
+  .cleanup-table td:nth-child(n+3) { padding-top: 0; color: var(--muted); font-size: 12.5px; }
+  .cleanup-table td:nth-child(3) { margin-left: 40px; }
+  .trash-table td.row-actions { margin-left: auto; }
   :root { --gutter: 14px; }
   .topbar { gap: 12px; }
   .nav { overflow-x: auto; scrollbar-width: thin; }
@@ -617,6 +689,10 @@ dialog .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; mar
   .chips { gap: 5px; }
   .chip { font-size: 12px; }
   .list-pane { --date-column: 68px; }
+  /* 窄屏的日期列放不下勾选框：默认隐藏，点“选择”进入勾选模式后加宽日期列显示 */
+  .list-pane:has(.results:not(.selecting)) .pick { display: none; }
+  .list-pane:has(.results.selecting) { --date-column: 96px; }
+  .select-toggle { display: inline; }
   .result-copy { padding-inline: 10px; }
   .actions .sep { display: none; }
   .actions .push { margin-left: 0; }

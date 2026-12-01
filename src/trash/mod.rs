@@ -84,6 +84,10 @@ pub struct StepRecord {
     pub applied: bool,
     /// 仅 CodexArchive：操作前是否已归档。原本已归档时本步骤不做任何事，还原时也不取消归档。
     pub pre_archived: Option<bool>,
+    /// 仅 CodexArchive：线程没有 rollout 文件(创建后没有对话的空会话)。Codex 无法归档这类线程，
+    /// 移入与还原时都不调用 Codex；彻底删除时仍用 `codex delete --force` 删除。
+    #[serde(default)]
+    pub no_rollout: bool,
 }
 
 /// 被移入回收区的会话。
@@ -184,6 +188,12 @@ pub fn retry(ctx: &mut WorkerCtx, id: &str) -> Result<()> {
             run_restore(ctx, &dir, &mut m, &no_hook).map(|_| ())
         }
         Op::Purge => {
+            if let Err(e) = check_no_new_conversation(&m) {
+                // 能查到新对话说明线程仍在 Codex 中、此前没有删掉：退回“在回收区”，可以还原后重新确认。
+                m.op = Op::Trash;
+                commit_trashed(ctx, &dir, &mut m)?;
+                return Err(e);
+            }
             m.state = State::Purging;
             write_manifest(&dir, &m)?;
             run_purge(ctx, &dir, &mut m, &no_hook)
@@ -370,6 +380,17 @@ fn trash_with(ctx: &mut WorkerCtx, agent: Agent, native_id: &str, confirmed: &st
         validate_plan(&plan, &home)?;
         plan.steps
     };
+    // 仍在 Codex 中打开的线程无法归档(codex archive 只报 failed to archive session)：在改动任何数据前说明原因。
+    for kind in &steps {
+        if let StepKind::CodexArchive { thread_id, .. } = kind
+            && codex_thread_running(ctx, thread_id)?
+        {
+            return Err(conflict(tr(
+                "这个 Codex 会话正在运行(在 Codex 中仍打开着)，请先在 Codex 中退出该会话，再移入回收区",
+                "This Codex session is still open in Codex. Exit it there first, then move it to the trash",
+            )));
+        }
+    }
 
     let short: String = native_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
     let id = format!("{}-{}-{short}", now_ms(), agent.as_str());
@@ -388,13 +409,15 @@ fn trash_with(ctx: &mut WorkerCtx, agent: Agent, native_id: &str, confirmed: &st
             cwd: indexed.meta.cwd.clone(),
             fingerprint: confirmed.to_string(),
         },
-        steps: steps.into_iter().map(|kind| StepRecord { kind, applied: false, pre_archived: None }).collect(),
+        steps: steps.into_iter().map(|kind| StepRecord { kind, applied: false, pre_archived: None, no_rollout: false }).collect(),
         trashed_at: now_ms(),
         error: None,
     };
     for step in &mut m.steps {
         if let StepKind::CodexArchive { thread_id, state_db } = &step.kind {
-            step.pre_archived = Some(codex_archived(state_db, thread_id)?.ok_or_else(|| anyhow!(t!("Codex 线程不存在：{}", "Codex thread not found: {}", thread_id)))?);
+            let not_found = || anyhow!(t!("Codex 线程不存在：{}", "Codex thread not found: {}", thread_id));
+            step.pre_archived = Some(codex_archived(state_db, thread_id)?.ok_or_else(not_found)?);
+            step.no_rollout = !codex_rollout_exists(state_db, thread_id)?.ok_or_else(not_found)?;
         }
     }
     write_manifest(&dir, &m)?;
@@ -492,10 +515,29 @@ fn purge_with(ctx: &mut WorkerCtx, id: &str, hook: Hook) -> Result<()> {
     if m.state != State::Trashed {
         return Err(conflict(tr("该条目当前不能彻底删除", "This entry cannot be deleted permanently right now")));
     }
+    check_no_new_conversation(&m)?;
     m.op = Op::Purge;
     m.state = State::Purging;
     write_manifest(&dir, &m)?;
     run_purge(ctx, &dir, &mut m, hook)
+}
+
+/// 彻底删除(首次与重试)前、改动清单之前调用：跳过归档的空线程仍留在 Codex 中，移入后可能被继续使用，
+/// 出现 rollout 文件时停止，不删除移入后的新内容；条目状态不变，可以还原。
+fn check_no_new_conversation(m: &Manifest) -> Result<()> {
+    for step in &m.steps {
+        if let StepKind::CodexArchive { thread_id, state_db } = &step.kind
+            && step.no_rollout
+            && codex_rollout_exists(state_db, thread_id)? == Some(true)
+        {
+            return Err(conflict(t!(
+                "Codex 会话 {} 在移入回收区后有了新对话，已停止彻底删除；请还原后重新确认",
+                "Codex session {} has a new conversation since it was moved to the trash; permanent deletion stopped. Restore it and confirm again",
+                thread_id
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// 删除 `payload/` 并永久删除 Codex 线程，之后提交索引并删除条目目录。
@@ -507,7 +549,8 @@ fn run_purge(ctx: &mut WorkerCtx, dir: &Path, m: &mut Manifest, hook: Hook) -> R
     for step in &m.steps {
         if let StepKind::CodexArchive { thread_id, state_db } = &step.kind
             && codex_archived(state_db, thread_id)?.is_some()
-            && let Err(e) = run_codex(ctx, state_db, &["delete", thread_id])
+            // Codex CLI 0.172 起，没有交互终端时 delete 必须带 --force(会话需用 UUID 指定)。
+            && let Err(e) = run_codex(ctx, state_db, &["delete", "--force", thread_id])
                 .and_then(|()| expect_codex_state(state_db, thread_id, None, "delete"))
         {
             mark_needs_attention(ctx, dir, m, t!("彻底删除失败：{:#}", "Permanent deletion failed: {:#}", e))?;
@@ -621,9 +664,9 @@ fn mark_needs_attention(ctx: &mut WorkerCtx, dir: &Path, m: &mut Manifest, error
     ctx.index.apply_trash_entry(&row(m), STATUS_TRASHED)
 }
 
-/// 原本已归档的 Codex 线程不需要做任何事。
+/// 原本已归档、或没有 rollout 文件(无法归档)的 Codex 线程不需要做任何事。
 fn is_noop(step: &StepRecord) -> bool {
-    matches!(step.kind, StepKind::CodexArchive { .. }) && step.pre_archived == Some(true)
+    matches!(step.kind, StepKind::CodexArchive { .. }) && (step.pre_archived == Some(true) || step.no_rollout)
 }
 
 fn apply_step(ctx: &WorkerCtx, dir: &Path, step: &mut StepRecord) -> Result<()> {
@@ -665,7 +708,7 @@ fn refresh_actual(dir: &Path, m: &mut Manifest) -> Result<()> {
                 };
             }
             StepKind::CodexArchive { thread_id, state_db } => {
-                if step.pre_archived == Some(true) {
+                if is_noop(step) {
                     continue;
                 }
                 step.applied = codex_archived(state_db, thread_id)?.ok_or_else(|| anyhow!(t!("Codex 线程不存在：{}", "Codex thread not found: {}", thread_id)))?;
@@ -776,6 +819,20 @@ fn unsupported(agent: Agent) -> anyhow::Error {
 fn codex_archived(state_db: &Path, thread_id: &str) -> Result<Option<bool>> {
     let conn = open_ro(state_db)?;
     Ok(conn.query_row("SELECT archived FROM threads WHERE id = ?1", [thread_id], |r| r.get::<_, bool>(0)).optional()?)
+}
+
+/// Codex 打开线程时在 `<CODEX_HOME>/thread-writer-locks/<线程 ID>.lock` 持有写入锁，退出后锁文件删除
+/// (2026年12月1日本机观察：目录中现存的锁文件都被运行中的 Codex 进程占用)。只检查文件是否存在。
+fn codex_thread_running(ctx: &WorkerCtx, thread_id: &str) -> Result<bool> {
+    let home = ctx.config.read().map_err(|_| anyhow!(tr("配置锁中毒", "Config lock poisoned")))?.agent(Agent::Codex).home.clone();
+    Ok(home.join("thread-writer-locks").join(format!("{thread_id}.lock")).exists())
+}
+
+/// 只读查询 Codex 线程的 rollout 文件是否存在；线程不存在时返回 None。
+fn codex_rollout_exists(state_db: &Path, thread_id: &str) -> Result<Option<bool>> {
+    let conn = open_ro(state_db)?;
+    let path: Option<String> = conn.query_row("SELECT rollout_path FROM threads WHERE id = ?1", [thread_id], |r| r.get(0)).optional()?;
+    Ok(path.map(|p| Path::new(&p).exists()))
 }
 
 /// 原生命令已返回成功、但结果无法确认的错误：不能回滚，只能保留清单待人工处理。

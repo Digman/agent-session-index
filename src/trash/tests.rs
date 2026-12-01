@@ -77,10 +77,13 @@ impl Env {
         v
     }
 
-    /// 测试用 Codex：建最小 `state_5.sqlite` 并生成替身 CLI，替身把参数写入日志并更新归档状态。
+    /// 测试用 Codex：建最小 `state_5.sqlite` 与 rollout 文件，并生成替身 CLI。替身把参数写入日志并更新归档状态，
+    /// 行为与 Codex CLI 0.172 一致：`delete` 不带 `--force` 时拒绝执行，没有 rollout 文件的线程 `archive` 失败。
     fn codex_session(&mut self, archived: bool) -> String {
         let home = self.root.join("codex");
-        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        let rollout = home.join("sessions/rollout-th1.jsonl");
+        std::fs::write(&rollout, "").unwrap();
         let db_path = home.join("state_5.sqlite");
         let db = Connection::open(&db_path).unwrap();
         db.execute_batch(
@@ -92,8 +95,8 @@ impl Env {
         .unwrap();
         db.execute(
             "INSERT INTO threads (id, rollout_path, created_at, updated_at, source, cwd, title, archived, first_user_message)
-             VALUES (?1, '/none', 1, 2, 'cli', '/work', '标题', ?2, '提问')",
-            rusqlite::params![CODEX_ID, archived],
+             VALUES (?1, ?2, 1, 2, 'cli', '/work', '标题', ?3, '提问')",
+            rusqlite::params![CODEX_ID, rollout.to_str().unwrap(), archived],
         )
         .unwrap();
         let log = self.root.join("codex.log");
@@ -101,7 +104,7 @@ impl Env {
         std::fs::write(
             &stub,
             format!(
-                "#!/bin/sh\necho \"$@\" >> '{log}'\ncase \"$1\" in\n  archive) v=1;;\n  unarchive) v=0;;\n  delete) /usr/bin/sqlite3 '{db}' \"DELETE FROM threads WHERE id='$2'\"; exit 0;;\nesac\n/usr/bin/sqlite3 '{db}' \"UPDATE threads SET archived=$v WHERE id='$2'\"\n",
+                "#!/bin/sh\necho \"$@\" >> '{log}'\nfor id; do :; done\ncase \"$1\" in\n  archive) [ -f \"$(/usr/bin/sqlite3 '{db}' \"SELECT rollout_path FROM threads WHERE id='$id'\")\" ] || {{ echo 'Error: failed to archive session' >&2; exit 1; }}; v=1;;\n  unarchive) v=0;;\n  delete) [ \"$2\" = --force ] || {{ echo 'Error: cannot confirm session deletion without an interactive terminal; rerun with --force and a session UUID' >&2; exit 1; }}; /usr/bin/sqlite3 '{db}' \"DELETE FROM threads WHERE id='$id'\"; exit 0;;\nesac\n/usr/bin/sqlite3 '{db}' \"UPDATE threads SET archived=$v WHERE id='$id'\"\n",
                 log = log.display(),
                 db = db_path.display()
             ),
@@ -304,9 +307,88 @@ fn codex_archive_unarchive_and_delete_calls() {
     };
     let id = trash_session(&mut e.ctx, Agent::Codex, CODEX_ID, &fp).unwrap();
     purge(&mut e.ctx, &id).unwrap();
-    assert_eq!(e.codex_log(), "archive th1\nunarchive th1\narchive th1\ndelete th1\n");
+    assert_eq!(e.codex_log(), "archive th1\nunarchive th1\narchive th1\ndelete --force th1\n");
     assert_eq!(e.codex_archived(), None);
     assert_eq!(e.status(Agent::Codex, CODEX_ID).as_deref(), Some(STATUS_MISSING));
+}
+
+#[test]
+fn codex_empty_thread_skips_archive_and_deletes_on_purge() {
+    let mut e = env();
+    e.codex_session(false);
+    // 创建后没有对话的空会话：状态库有记录，rollout 文件不存在，Codex 无法归档。
+    std::fs::remove_file(e.root.join("codex/sessions/rollout-th1.jsonl")).unwrap();
+    e.sync(Agent::Codex);
+    let fp = e.fingerprint(Agent::Codex, CODEX_ID);
+    let id = trash_session(&mut e.ctx, Agent::Codex, CODEX_ID, &fp).unwrap();
+    assert_eq!(e.status(Agent::Codex, CODEX_ID).as_deref(), Some(STATUS_TRASHED));
+    restore(&mut e.ctx, &id).unwrap();
+    assert_eq!(e.codex_log(), "", "空会话移入与还原都不调用 Codex");
+    e.sync(Agent::Codex);
+    let fp = e.fingerprint(Agent::Codex, CODEX_ID);
+    let id = trash_session(&mut e.ctx, Agent::Codex, CODEX_ID, &fp).unwrap();
+    purge(&mut e.ctx, &id).unwrap();
+    assert_eq!(e.codex_log(), "delete --force th1\n");
+    assert_eq!(e.codex_archived(), None);
+}
+
+#[test]
+fn codex_empty_thread_with_new_conversation_not_deleted() {
+    let mut e = env();
+    e.codex_session(false);
+    let rollout = e.root.join("codex/sessions/rollout-th1.jsonl");
+    std::fs::remove_file(&rollout).unwrap();
+    e.sync(Agent::Codex);
+    let fp = e.fingerprint(Agent::Codex, CODEX_ID);
+    let id = trash_session(&mut e.ctx, Agent::Codex, CODEX_ID, &fp).unwrap();
+    // 移入后在 Codex 中继续使用这个线程，产生了 rollout 文件。
+    std::fs::write(&rollout, "").unwrap();
+    let err = purge(&mut e.ctx, &id).unwrap_err().to_string();
+    assert!(err.contains("新对话"), "{err}");
+    assert_eq!(e.codex_log(), "", "不得调用 delete");
+    assert_eq!(e.codex_archived(), Some(false));
+    assert_eq!(e.status(Agent::Codex, CODEX_ID).as_deref(), Some(STATUS_TRASHED), "条目仍在回收区，可以还原");
+    let entry = e.ctx.paths.trash_dir().join(&id);
+    assert_eq!(read_manifest(&entry).unwrap().state, State::Trashed, "拦截发生在删除开始之前，清单不得进入删除中");
+    restore(&mut e.ctx, &id).unwrap();
+    assert_eq!(e.codex_log(), "", "还原也不调用 Codex");
+}
+
+#[test]
+fn codex_empty_thread_retry_purge_checks_new_conversation() {
+    let mut e = env();
+    e.codex_session(false);
+    let rollout = e.root.join("codex/sessions/rollout-th1.jsonl");
+    std::fs::remove_file(&rollout).unwrap();
+    e.sync(Agent::Codex);
+    let fp = e.fingerprint(Agent::Codex, CODEX_ID);
+    let id = trash_session(&mut e.ctx, Agent::Codex, CODEX_ID, &fp).unwrap();
+    // 第一次彻底删除时 Codex 命令失败，条目变为需要处理。
+    std::fs::write(e.root.join("fake-codex"), format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", e.root.join("codex.log").display())).unwrap();
+    assert!(purge(&mut e.ctx, &id).is_err());
+    let entry = e.ctx.paths.trash_dir().join(&id);
+    assert_eq!(read_manifest(&entry).unwrap().state, State::NeedsAttention);
+    // 之后在 Codex 中用这个线程开始了对话，再点重试。
+    std::fs::write(&rollout, "").unwrap();
+    let err = retry(&mut e.ctx, &id).unwrap_err().to_string();
+    assert!(err.contains("新对话"), "{err}");
+    assert_eq!(e.codex_log(), "delete --force th1\n", "重试不得再次调用 delete");
+    assert_eq!(read_manifest(&entry).unwrap().state, State::Trashed, "线程仍在，条目退回在回收区");
+    restore(&mut e.ctx, &id).unwrap();
+}
+
+#[test]
+fn codex_running_thread_refused_before_any_change() {
+    let mut e = env();
+    let fp = e.codex_session(false);
+    // Codex 中仍打开着的线程有写入锁文件，codex archive 会失败。
+    std::fs::create_dir_all(e.root.join("codex/thread-writer-locks")).unwrap();
+    std::fs::write(e.root.join("codex/thread-writer-locks/th1.lock"), "").unwrap();
+    let err = trash_session(&mut e.ctx, Agent::Codex, CODEX_ID, &fp).unwrap_err().to_string();
+    assert!(err.contains("正在运行"), "{err}");
+    assert_eq!(e.codex_log(), "", "不调用 Codex");
+    assert!(e.entries().is_empty(), "不写回收区清单");
+    assert_eq!(e.status(Agent::Codex, CODEX_ID).as_deref(), Some(STATUS_ACTIVE));
 }
 
 #[test]
