@@ -1,6 +1,6 @@
 [package]
 name = "agent-session-index"
-version = "1.1.1"
+version = "1.1.2"
 edition = "2024"
 description = "本机 AI Agent 会话管理：导入、搜索、恢复、导出、清理与跨 agent 接续"
 license = "MIT"
