@@ -153,49 +153,25 @@ pub fn terminal_invocation(
 /// 等待终端响应的上限；首次控制某个 App 时 macOS 可能弹出自动化授权并阻塞 osascript。
 pub const TERMINAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// 返回 (EOF, 是否读到数据)；非阻塞流暂时无数据时留待下一轮读取。
-fn read_output(stream: &mut UnixStream, output: &mut Vec<u8>) -> io::Result<(bool, bool)> {
-    let mut buffer = [0; 8192];
-    match stream.read(&mut buffer) {
-        Ok(0) => Ok((true, false)),
-        Ok(n) => {
-            output.extend_from_slice(&buffer[..n]);
-            Ok((false, true))
-        }
-        Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => Ok((false, false)),
-        Err(e) => Err(e),
-    }
-}
-
-fn invocation_output(command: &mut Command, timeout: std::time::Duration, capture_stdout: bool) -> Result<Vec<u8>> {
+/// 带超时执行启动程序，超时后结束子进程并返回说明。
+pub fn run_invocation_with_timeout(program: &Path, args: &[String], timeout: std::time::Duration) -> Result<()> {
     let deadline = std::time::Instant::now() + timeout;
-    let (mut stdout, target) = if capture_stdout {
-        let (reader, writer) = UnixStream::pair().context(tr("创建终端输出通道失败", "Failed to create terminal output channel"))?;
-        reader.set_nonblocking(true).context(tr("创建终端输出通道失败", "Failed to create terminal output channel"))?;
-        (Some(reader), std::process::Stdio::from(OwnedFd::from(writer)))
-    } else {
-        (None, std::process::Stdio::null())
-    };
     let (mut stderr, writer) = UnixStream::pair().context(tr("创建终端输出通道失败", "Failed to create terminal output channel"))?;
     stderr.set_nonblocking(true).context(tr("创建终端输出通道失败", "Failed to create terminal output channel"))?;
-    let program = PathBuf::from(command.get_program());
-    let spawned = command
+    let mut child = Command::new(program)
+        .args(args)
         .stdin(std::process::Stdio::null())
-        .stdout(target)
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(OwnedFd::from(writer)))
-        .spawn();
-    // Command 会保留写端供再次 spawn 使用；关闭父进程的副本，读端才能收到 EOF。
-    command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    let mut child = spawned
+        .spawn()
         .with_context(|| crate::t!("启动终端失败：无法执行 {}", "Failed to start the terminal: cannot run {}", program.display()))?;
     let timed_out = || anyhow!(crate::t!(
         "终端在 {} 秒内没有响应，可能正在等待 macOS 的自动化授权。请在系统弹窗中允许后重试，或使用复制的命令",
         "The terminal did not respond within {} seconds; it may be waiting for macOS automation permission. Allow it in the system prompt and try again, or use the copied command",
         timeout.as_secs().max(1)
     ));
-    let mut output = Vec::new();
     let mut errors = Vec::new();
-    let mut stdout_done = !capture_stdout;
+    let mut buffer = [0; 8192];
     let mut stderr_done = false;
     let mut status = None;
     let result: Result<_> = (|| {
@@ -204,23 +180,20 @@ fn invocation_output(command: &mut Command, timeout: std::time::Duration, captur
                 return Err(timed_out());
             }
             let mut progressed = false;
-            if !stdout_done && let Some(stream) = stdout.as_mut() {
-                let (done, read) = read_output(stream, &mut output).context(tr("读取终端输出失败", "Failed to read terminal output"))?;
-                stdout_done = done;
-                progressed |= done || read;
-            }
             if !stderr_done {
-                match read_output(&mut stderr, &mut errors) {
-                    Ok((done, read)) => { stderr_done = done; progressed |= done || read; }
+                match stderr.read(&mut buffer) {
+                    Ok(0) => { stderr_done = true; progressed = true; }
+                    Ok(n) => { errors.extend_from_slice(&buffer[..n]); progressed = true; }
+                    Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
                     Err(_) => { stderr_done = true; progressed = true; }
                 }
             }
             if status.is_none() {
                 status = child.try_wait()?;
             }
-            if let Some(status) = &status && stdout_done {
+            if let Some(status) = &status {
                 if status.success() {
-                    return Ok(output);
+                    return Ok(());
                 }
                 if stderr_done {
                     let stderr = String::from_utf8(errors).unwrap_or_default();
@@ -237,11 +210,6 @@ fn invocation_output(command: &mut Command, timeout: std::time::Duration, captur
         let _ = child.wait();
     }
     result
-}
-
-/// 带超时执行启动程序，超时后结束子进程并返回说明。
-pub fn run_invocation_with_timeout(program: &Path, args: &[String], timeout: std::time::Duration) -> Result<()> {
-    invocation_output(Command::new(program).args(args), timeout, false).map(|_| ())
 }
 
 /// 执行启动程序，最多等待 `TERMINAL_TIMEOUT`；非零退出时返回包含 stderr 的错误。
@@ -332,32 +300,20 @@ mod tests {
     }
 
     #[test]
-    fn captured_query_output_handles_large_responses_and_timeout() {
-        let output = invocation_output(Command::new("/usr/bin/head").args(["-c", "262144", "/dev/zero"]), std::time::Duration::from_secs(3), true).unwrap();
-        assert_eq!(output.len(), 262144);
+    fn stderr_deadline_covers_handles_inherited_by_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("holder.pid");
+        let script = format!(
+            "/bin/sleep 2 >/dev/null & holder_pid=$!; printf '%s' \"$holder_pid\" > {}; printf failure >&2; exit 7",
+            super::super::sh_quote(pid_file.to_str().unwrap()),
+        );
         let start = std::time::Instant::now();
-        assert!(invocation_output(Command::new("/bin/sleep").arg("30"), std::time::Duration::from_millis(100), true).is_err());
-        assert!(start.elapsed() < std::time::Duration::from_secs(3));
-    }
-
-    #[test]
-    fn output_deadline_covers_handles_inherited_by_descendants() {
-        for (stream, capture_stdout) in [("stdout", true), ("stderr", true), ("stderr", false)] {
-            let dir = tempfile::tempdir().unwrap();
-            let pid_file = dir.path().join("holder.pid");
-            let redirect = if stream == "stdout" { "2>/dev/null" } else { ">/dev/null" };
-            let script = format!(
-                "/bin/sleep 2 {redirect} & holder_pid=$!; printf '%s' \"$holder_pid\" > {}; printf done; printf failure >&2; exit {}",
-                super::super::sh_quote(pid_file.to_str().unwrap()), if stream == "stdout" { 0 } else { 7 },
-            );
-            let start = std::time::Instant::now();
-            let result = invocation_output(Command::new("/bin/sh").args(["-c", &script]), std::time::Duration::from_millis(100), capture_stdout);
-            let elapsed = start.elapsed();
-            let pid: u32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
-            let _ = Command::new("/bin/kill").arg(pid.to_string()).output();
-            assert!(result.is_err(), "{stream}: expected a timeout");
-            assert!(elapsed < std::time::Duration::from_secs(1), "{stream}: {elapsed:?}");
-        }
+        let result = run_invocation_with_timeout(Path::new("/bin/sh"), &["-c".into(), script], std::time::Duration::from_millis(100));
+        let elapsed = start.elapsed();
+        let pid: u32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        let _ = Command::new("/bin/kill").arg(pid.to_string()).output();
+        assert!(result.unwrap_err().to_string().contains("自动化授权"));
+        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
     }
 
     #[test]
@@ -369,18 +325,18 @@ mod tests {
             super::super::sh_quote(pid_file.to_str().unwrap()),
         );
         let start = std::time::Instant::now();
-        let result = invocation_output(Command::new("/bin/sh").args(["-c", &script]), std::time::Duration::from_secs(2), true);
+        let result = run_invocation_with_timeout(Path::new("/bin/sh"), &["-c".into(), script], std::time::Duration::from_secs(2));
         let elapsed = start.elapsed();
         let pid: u32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
         let _ = Command::new("/bin/kill").arg(pid.to_string()).output();
-        assert_eq!(result.unwrap(), b"done");
+        result.unwrap();
         assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
     }
 
     #[test]
-    fn large_stdout_and_stderr_are_drained_before_failure() {
-        let script = "/usr/bin/head -c 262144 /dev/zero & /usr/bin/head -c 262144 /dev/zero >&2; wait; exit 7";
-        let error = invocation_output(Command::new("/bin/sh").args(["-c", script]), std::time::Duration::from_secs(3), true).unwrap_err().to_string();
+    fn large_stderr_is_drained_before_failure() {
+        let script = "/usr/bin/head -c 262144 /dev/zero >&2; exit 7";
+        let error = run_invocation_with_timeout(Path::new("/bin/sh"), &["-c".into(), script.into()], std::time::Duration::from_secs(3)).unwrap_err().to_string();
         assert!(error.len() >= 262144, "stderr should be drained, got {} bytes", error.len());
     }
 
