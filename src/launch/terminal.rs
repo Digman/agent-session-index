@@ -2,7 +2,11 @@
 //! 或 `/bin/sh -c` 的位置参数传递，不拼进脚本源码。
 
 use std::ffi::OsStr;
+use std::io::{self, Read};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -90,6 +94,7 @@ const GHOSTTY_SCRIPT: &str = r#"on run argv
 end run"#;
 
 /// cmux：新建并选中工作区，成功后把 cmux 切到前台，用户才能直接看到恢复的会话。
+/// 不向现有 surface 写入命令，避免提交尚未执行的 Shell 输入。
 /// 命令行程序要连上正在运行的应用才能新建工作区，所以先用 `ping` 检查；连不上时在后台打开应用(打开失败立即报错)，
 /// 每 0.2 秒检查一次，从打开起最多等 10 秒。仍连不上时输出说明和 cmux 自己的原话：可能是应用没起来，
 /// 也可能是 cmux 只允许在它里面启动的程序控制它(默认设置)，原话按 cmux 的界面语言显示，这里不解析。
@@ -150,41 +155,61 @@ pub const TERMINAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 /// 带超时执行启动程序，超时后结束子进程并返回说明。
 pub fn run_invocation_with_timeout(program: &Path, args: &[String], timeout: std::time::Duration) -> Result<()> {
-    use std::io::Read;
-    let mut child = std::process::Command::new(program)
+    let deadline = std::time::Instant::now() + timeout;
+    let (mut stderr, writer) = UnixStream::pair().context(tr("创建终端输出通道失败", "Failed to create terminal output channel"))?;
+    stderr.set_nonblocking(true).context(tr("创建终端输出通道失败", "Failed to create terminal output channel"))?;
+    let mut child = Command::new(program)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::from(OwnedFd::from(writer)))
         .spawn()
         .with_context(|| crate::t!("启动终端失败：无法执行 {}", "Failed to start the terminal: cannot run {}", program.display()))?;
-    let deadline = std::time::Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+    let timed_out = || anyhow!(crate::t!(
+        "终端在 {} 秒内没有响应，可能正在等待 macOS 的自动化授权。请在系统弹窗中允许后重试，或使用复制的命令",
+        "The terminal did not respond within {} seconds; it may be waiting for macOS automation permission. Allow it in the system prompt and try again, or use the copied command",
+        timeout.as_secs().max(1)
+    ));
+    let mut errors = Vec::new();
+    let mut buffer = [0; 8192];
+    let mut stderr_done = false;
+    let mut status = None;
+    let result: Result<_> = (|| {
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err(timed_out());
+            }
+            let mut progressed = false;
+            if !stderr_done {
+                match stderr.read(&mut buffer) {
+                    Ok(0) => { stderr_done = true; progressed = true; }
+                    Ok(n) => { errors.extend_from_slice(&buffer[..n]); progressed = true; }
+                    Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
+                    Err(_) => { stderr_done = true; progressed = true; }
+                }
+            }
+            if status.is_none() {
+                status = child.try_wait()?;
+            }
+            if let Some(status) = &status {
+                if status.success() {
+                    return Ok(());
+                }
+                if stderr_done {
+                    let stderr = String::from_utf8(errors).unwrap_or_default();
+                    bail!("{}", crate::t!("启动终端失败：{}", "Failed to start the terminal: {}", stderr.trim()));
+                }
+            }
+            if !progressed {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!(
-                "{}",
-                crate::t!(
-                    "终端在 {} 秒内没有响应，可能正在等待 macOS 的自动化授权。请在系统弹窗中允许后重试，或使用复制的命令",
-                    "The terminal did not respond within {} seconds; it may be waiting for macOS automation permission. Allow it in the system prompt and try again, or use the copied command",
-                    timeout.as_secs().max(1)
-                )
-            );
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    };
-    if !status.success() {
-        let mut stderr = String::new();
-        if let Some(mut pipe) = child.stderr.take() {
-            let _ = pipe.read_to_string(&mut stderr);
-        }
-        bail!("{}", crate::t!("启动终端失败：{}", "Failed to start the terminal: {}", stderr.trim()));
+    })();
+    if result.is_err() && status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    Ok(())
+    result
 }
 
 /// 执行启动程序，最多等待 `TERMINAL_TIMEOUT`；非零退出时返回包含 stderr 的错误。
@@ -241,6 +266,78 @@ mod tests {
         let got = std::fs::read_to_string(&log).unwrap();
         let expected = ["new-workspace", "--cwd", cwd.to_str().unwrap(), "--command", "/bin/sh /data/launch/0123456789abcdef.sh", "--name", title, "--focus", "true"];
         assert_eq!(got.lines().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn cmux_creates_workspace_without_optional_probes_or_existing_surface_input() {
+        let focused = r#"{"focused":{"surface_type":"terminal","window_id":"w","workspace_id":"ws","surface_id":"s"}}"#;
+        let idle = r#"{"sample":{"enumeration_complete":true,"process_details":true},"windows":[{"workspaces":[{"panes":[{"surfaces":[{
+            "id":"s","type":"terminal","tty":"ttys007","foreground_pgids":[42],
+            "processes":[{"pid":42,"pgid":42,"tpgid":42,"path":"/bin/sh","children":[]}]
+        }]}]}]}]}"#;
+        for (identity, exit_code) in [(focused, 0), (focused, 7), ("invalid JSON", 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let cmux = dir.path().join("cmux");
+            let calls = dir.path().join("calls");
+            let quoted_calls = super::super::sh_quote(calls.to_str().unwrap());
+            stub(&cmux, &format!(
+                "printf '%s\\n' \"$1\" >> {quoted_calls}\n\
+                 case \"$1\" in\n\
+                   ping|new-workspace) exit 0 ;;\n\
+                   identify) printf '%s\\n' {identity}; exit {exit_code} ;;\n\
+                   top) printf '%s\\n' {idle} ;;\n\
+                   *) exit 9 ;;\n\
+                 esac\n",
+                identity = super::super::sh_quote(identity), idle = super::super::sh_quote(idle),
+            ));
+            let open = dir.path().join("open");
+            stub(&open, &format!("printf 'open\\n' >> {quoted_calls}\n"));
+            let (program, mut args) = terminal_invocation(Terminal::Cmux, &prepared(), Path::new("/work/x"), "标题", &cmux);
+            args[6] = open.to_string_lossy().into_owned();
+            run_invocation(&program, &args).unwrap();
+            assert_eq!(std::fs::read_to_string(calls).unwrap(), "ping\nnew-workspace\nopen\n", "identify exit={exit_code}, output={identity}");
+        }
+    }
+
+    #[test]
+    fn stderr_deadline_covers_handles_inherited_by_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("holder.pid");
+        let script = format!(
+            "/bin/sleep 2 >/dev/null & holder_pid=$!; printf '%s' \"$holder_pid\" > {}; printf failure >&2; exit 7",
+            super::super::sh_quote(pid_file.to_str().unwrap()),
+        );
+        let start = std::time::Instant::now();
+        let result = run_invocation_with_timeout(Path::new("/bin/sh"), &["-c".into(), script], std::time::Duration::from_millis(100));
+        let elapsed = start.elapsed();
+        let pid: u32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        let _ = Command::new("/bin/kill").arg(pid.to_string()).output();
+        assert!(result.unwrap_err().to_string().contains("自动化授权"));
+        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+    }
+
+    #[test]
+    fn successful_command_does_not_wait_for_inherited_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("holder.pid");
+        let script = format!(
+            "/bin/sleep 5 >/dev/null & holder_pid=$!; printf '%s' \"$holder_pid\" > {}; printf done",
+            super::super::sh_quote(pid_file.to_str().unwrap()),
+        );
+        let start = std::time::Instant::now();
+        let result = run_invocation_with_timeout(Path::new("/bin/sh"), &["-c".into(), script], std::time::Duration::from_secs(2));
+        let elapsed = start.elapsed();
+        let pid: u32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        let _ = Command::new("/bin/kill").arg(pid.to_string()).output();
+        result.unwrap();
+        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+    }
+
+    #[test]
+    fn large_stderr_is_drained_before_failure() {
+        let script = "/usr/bin/head -c 262144 /dev/zero >&2; exit 7";
+        let error = run_invocation_with_timeout(Path::new("/bin/sh"), &["-c".into(), script.into()], std::time::Duration::from_secs(3)).unwrap_err().to_string();
+        assert!(error.len() >= 262144, "stderr should be drained, got {} bytes", error.len());
     }
 
     /// 在临时应用目录下建一个应用；`cli` 为 true 时同时放入可执行的 cmux 命令行程序。

@@ -408,15 +408,15 @@ fn build_launch(
 /// 在默认终端中执行已生成的命令；失败时返回错误说明，命令仍可复制使用。
 fn open_terminal(state: &AppState, prepared: &PreparedLaunch, cwd: &Path, title: &str) -> Option<String> {
     let terminal = state.0.config.read().map(|c| c.terminal).unwrap_or_default();
-    let cmux = if terminal == Terminal::Cmux {
-        match find_cmux(&std::env::var_os("PATH").unwrap_or_default(), &app_dirs()) {
-            Ok(p) => p,
-            Err(e) => return Some(e.to_string()),
-        }
+    let invocation = if terminal == Terminal::Cmux {
+        find_cmux(&std::env::var_os("PATH").unwrap_or_default(), &app_dirs()).map(|cmux| terminal_invocation(terminal, prepared, cwd, title, &cmux))
     } else {
-        PathBuf::new()
+        Ok(terminal_invocation(terminal, prepared, cwd, title, Path::new("")))
     };
-    let (program, args) = terminal_invocation(terminal, prepared, cwd, title, &cmux);
+    let (program, args) = match invocation {
+        Ok(invocation) => invocation,
+        Err(e) => return Some(e.to_string()),
+    };
     run_invocation(&program, &args).err().map(|e| e.to_string())
 }
 
