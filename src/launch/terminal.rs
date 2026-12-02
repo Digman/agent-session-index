@@ -94,6 +94,7 @@ const GHOSTTY_SCRIPT: &str = r#"on run argv
 end run"#;
 
 /// cmux：新建并选中工作区，成功后把 cmux 切到前台，用户才能直接看到恢复的会话。
+/// 不向现有 surface 写入命令，避免提交尚未执行的 Shell 输入。
 /// 命令行程序要连上正在运行的应用才能新建工作区，所以先用 `ping` 检查；连不上时在后台打开应用(打开失败立即报错)，
 /// 每 0.2 秒检查一次，从打开起最多等 10 秒。仍连不上时输出说明和 cmux 自己的原话：可能是应用没起来，
 /// 也可能是 cmux 只允许在它里面启动的程序控制它(默认设置)，原话按 cmux 的界面语言显示，这里不解析。
@@ -109,94 +110,6 @@ if ! err=$("$cmux" ping 2>&1 >/dev/null); then
   done
 fi
 "$cmux" new-workspace --cwd "$1" --command "$2" --name "$3" --focus true && exec "$open_app" -b com.cmuxterm.app"#;
-
-/// argv：cmux、窗口、工作区、surface、恢复命令、open。发送失败后不新建工作区，避免重复启动。
-const CMUX_FOCUSED_SCRIPT: &str = r#""$0" send --window "$1" --workspace "$2" --surface "$3" "$4" &&
-"$0" send-key --window "$1" --workspace "$2" --surface "$3" enter &&
-exec "$5" -b com.cmuxterm.app"#;
-
-/// 只复用当前选中且前台仅有 Shell 的终端；被占用或无法确认状态时新建工作区。
-/// 目标只查询一次，后续发送固定使用该 ID。前台作业信息不证明 Shell 输入行为空。
-pub(crate) fn cmux_invocation(prepared: &PreparedLaunch, cwd: &Path, title: &str, cmux_bin: &Path) -> Result<(PathBuf, Vec<String>)> {
-    let query = |args: &[&str]| {
-        let mut command = Command::new(cmux_bin);
-        command.args(args);
-        for key in ["CMUX_WORKSPACE_ID", "CMUX_SURFACE_ID", "CMUX_TAB_ID"] {
-            command.env_remove(key);
-        }
-        invocation_output(&mut command, TERMINAL_TIMEOUT, true)
-    };
-    let target = if run_invocation(cmux_bin, &["ping".into()]).is_ok() {
-        let output = query(&["identify", "--no-caller", "--id-format", "uuids", "--json"])?;
-        let context: serde_json::Value = serde_json::from_slice(&output).context(tr("无法解析 cmux 的焦点信息", "Cannot parse cmux focus information"))?;
-        let focused = &context["focused"];
-        match (focused["surface_type"].as_str(), focused["window_id"].as_str(), focused["workspace_id"].as_str(), focused["surface_id"].as_str()) {
-            (Some("terminal"), Some(window), Some(workspace), Some(surface)) if !window.is_empty() && !workspace.is_empty() && !surface.is_empty() => {
-                Some([window, workspace, surface].map(str::to_owned))
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-    if let Some([window, workspace, surface]) = target
-        && let Ok(output) = query(&["top", "--window", &window, "--workspace", &workspace, "--processes", "--id-format", "uuids", "--json"])
-        && let Ok(top) = serde_json::from_slice::<serde_json::Value>(&output)
-        && let Ok(shells) = std::fs::read_to_string("/etc/shells")
-        && cmux_shell_is_idle(&top, &surface, &shells)
-    {
-        return Ok((
-            PathBuf::from("/bin/sh"),
-            vec![
-                "-c".into(),
-                CMUX_FOCUSED_SCRIPT.into(),
-                cmux_bin.to_string_lossy().into_owned(),
-                window,
-                workspace,
-                surface,
-                prepared.command.clone(),
-                "/usr/bin/open".into(),
-            ],
-        ));
-    }
-    Ok(terminal_invocation(Terminal::Cmux, prepared, cwd, title, cmux_bin))
-}
-
-fn cmux_shell_is_idle(top: &serde_json::Value, surface_id: &str, shells: &str) -> bool {
-    if top["sample"]["enumeration_complete"] != true || top["sample"]["process_details"] != true {
-        return false;
-    }
-    let surface = top["windows"].as_array().into_iter().flatten()
-        .flat_map(|w| w["workspaces"].as_array().into_iter().flatten())
-        .flat_map(|w| w["panes"].as_array().into_iter().flatten())
-        .flat_map(|p| p["surfaces"].as_array().into_iter().flatten())
-        .find(|s| s["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(surface_id)));
-    let Some(surface) = surface.filter(|s| s["type"] == "terminal" && s["tty"].as_str().is_some_and(|tty| !tty.is_empty())) else { return false };
-    let Some(groups) = surface["foreground_pgids"].as_array() else { return false };
-    let [group] = groups.as_slice() else { return false };
-    let Some(group) = group.as_i64().filter(|group| *group > 0) else { return false };
-    let Some(processes) = surface["processes"].as_array() else { return false };
-    let mut pending: Vec<_> = processes.iter().collect();
-    let mut foreground = None;
-    while let Some(process) = pending.pop() {
-        if let Some(children) = process["children"].as_array() {
-            pending.extend(children);
-        }
-        if process["pgid"].as_i64() == Some(group) {
-            if foreground.is_some() {
-                return false;
-            }
-            foreground = Some(process);
-        }
-    }
-    let Some(process) = foreground else { return false };
-    if process["pid"].as_i64() != Some(group) || process["tpgid"].as_i64() != Some(group) {
-        return false;
-    }
-    let Some(path) = process["path"].as_str().and_then(|path| Path::new(path).canonicalize().ok()) else { return false };
-    shells.lines().map(str::trim).filter(|line| line.starts_with('/'))
-        .filter_map(|shell| Path::new(shell).canonicalize().ok()).any(|shell| shell == path)
-}
 
 /// 生成启动终端的程序与参数；`cmux_bin` 为已解析的 cmux 路径，仅 cmux 使用。
 pub fn terminal_invocation(
@@ -387,165 +300,34 @@ mod tests {
         assert_eq!(got.lines().collect::<Vec<_>>(), expected);
     }
 
-    const FOCUSED_CMUX: &str = r#"{
-        "caller": {"window_id":"caller-window","workspace_id":"caller-workspace","surface_id":"caller-surface"},
-        "focused": {"surface_type":"terminal","window_id":"focused-window","workspace_id":"focused-workspace","surface_id":"focused-surface"}
-    }"#;
-
-    fn idle_cmux_top() -> serde_json::Value {
-        serde_json::json!({
-            "sample": {"enumeration_complete": true, "process_details": true},
-            "windows": [{"workspaces": [{"panes": [{"surfaces": [{
-                "id": "focused-surface", "type": "terminal", "tty": "ttys007",
-                "foreground_pgids": [42],
-                "processes": [{"pid": 42, "pgid": 42, "tpgid": 42, "path": "/bin/sh", "children": []}]
-            }]}]}]}]
-        })
-    }
-
-    fn top_surface(top: &mut serde_json::Value) -> &mut serde_json::Value {
-        &mut top["windows"][0]["workspaces"][0]["panes"][0]["surfaces"][0]
-    }
-
-    fn cmux_stub(dir: &Path, identity: &str, fail: &str) -> PathBuf {
-        let cmux = dir.join("cmux");
-        let calls = super::super::sh_quote(dir.join("calls").to_str().unwrap());
-        let args = super::super::sh_quote(dir.join("args").to_str().unwrap());
-        std::fs::write(dir.join("top.json"), idle_cmux_top().to_string()).unwrap();
-        stub(&cmux, &format!(
-            "printf '%s\\n' \"$1\" >> {calls}\n\
-             if [ \"$1\" = {fail} ]; then echo failed >&2; exit 7; fi\n\
-             case \"$1\" in\n\
-               ping) exit 0 ;;\n\
-               identify)\n\
-                 [ -z \"${{CMUX_WORKSPACE_ID-}}${{CMUX_SURFACE_ID-}}${{CMUX_TAB_ID-}}\" ] || exit 8\n\
-                 printf '%s\\n' {identity}\n\
-                 exit 0 ;;\n\
-               top)\n\
-                 [ -z \"${{CMUX_WORKSPACE_ID-}}${{CMUX_SURFACE_ID-}}${{CMUX_TAB_ID-}}\" ] || exit 8\n\
-                 printf '%s\\000' \"$@\" > {top_args}\n\
-                 cat {top}\n\
-                 exit $? ;;\n\
-             esac\n\
-             printf '%s\\000' \"$@\" >> {args}\n",
-            fail = super::super::sh_quote(fail), identity = super::super::sh_quote(identity),
-            top = super::super::sh_quote(dir.join("top.json").to_str().unwrap()),
-            top_args = super::super::sh_quote(dir.join("top-args").to_str().unwrap()),
-        ));
-        stub(&dir.join("open"), &format!("printf 'open\\n' >> {calls}\n"));
-        cmux
-    }
-
     #[test]
-    fn cmux_reuses_focused_terminal_and_pins_target() {
-        let dir = tempfile::tempdir().unwrap();
-        let cmux = cmux_stub(dir.path(), FOCUSED_CMUX, "");
-        let mut launch = prepared();
-        launch.command = format!("/bin/sh '/data/it's \"quoted\" $(touch {}) `bad`.sh'", dir.path().join("injected").display());
-        let (program, mut args) = cmux_invocation(&launch, Path::new("/work/x"), "标题", &cmux).unwrap();
-        args[7] = dir.path().join("open").to_string_lossy().into_owned();
-        run_invocation(&program, &args).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.path().join("calls")).unwrap(), "ping\nidentify\ntop\nsend\nsend-key\nopen\n");
-        let top_args = std::fs::read(dir.path().join("top-args")).unwrap();
-        assert_eq!(top_args, b"top\0--window\0focused-window\0--workspace\0focused-workspace\0--processes\0--id-format\0uuids\0--json\0");
-        let sent = std::fs::read(dir.path().join("args")).unwrap();
-        let got: Vec<_> = sent.split(|b| *b == 0).filter(|v| !v.is_empty()).map(|v| std::str::from_utf8(v).unwrap()).collect();
-        assert_eq!(got, [
-            "send", "--window", "focused-window", "--workspace", "focused-workspace", "--surface", "focused-surface", &launch.command,
-            "send-key", "--window", "focused-window", "--workspace", "focused-workspace", "--surface", "focused-surface", "enter",
-        ]);
-        assert!(!dir.path().join("injected").exists());
-    }
-
-    #[test]
-    fn cmux_creates_workspace_without_usable_focused_terminal() {
-        for identity in [
-            "{}",
-            r#"{"focused":null}"#,
-            r#"{"focused":{"surface_type":"browser","window_id":"w","workspace_id":"ws","surface_id":"s"}}"#,
-            r#"{"focused":{"surface_type":"terminal","window_id":"w","workspace_id":"ws"}}"#,
-            r#"{"focused":{"surface_type":"terminal","window_id":"w","workspace_id":"ws","surface_id":""}}"#,
-        ] {
+    fn cmux_creates_workspace_without_optional_probes_or_existing_surface_input() {
+        let focused = r#"{"focused":{"surface_type":"terminal","window_id":"w","workspace_id":"ws","surface_id":"s"}}"#;
+        let idle = r#"{"sample":{"enumeration_complete":true,"process_details":true},"windows":[{"workspaces":[{"panes":[{"surfaces":[{
+            "id":"s","type":"terminal","tty":"ttys007","foreground_pgids":[42],
+            "processes":[{"pid":42,"pgid":42,"tpgid":42,"path":"/bin/sh","children":[]}]
+        }]}]}]}]}"#;
+        for (identity, exit_code) in [(focused, 0), (focused, 7), ("invalid JSON", 0)] {
             let dir = tempfile::tempdir().unwrap();
-            let cmux = cmux_stub(dir.path(), identity, "");
-            let (program, mut args) = cmux_invocation(&prepared(), Path::new("/work/x"), "标题", &cmux).unwrap();
-            args[6] = dir.path().join("open").to_string_lossy().into_owned();
+            let cmux = dir.path().join("cmux");
+            let calls = dir.path().join("calls");
+            let quoted_calls = super::super::sh_quote(calls.to_str().unwrap());
+            stub(&cmux, &format!(
+                "printf '%s\\n' \"$1\" >> {quoted_calls}\n\
+                 case \"$1\" in\n\
+                   ping|new-workspace) exit 0 ;;\n\
+                   identify) printf '%s\\n' {identity}; exit {exit_code} ;;\n\
+                   top) printf '%s\\n' {idle} ;;\n\
+                   *) exit 9 ;;\n\
+                 esac\n",
+                identity = super::super::sh_quote(identity), idle = super::super::sh_quote(idle),
+            ));
+            let open = dir.path().join("open");
+            stub(&open, &format!("printf 'open\\n' >> {quoted_calls}\n"));
+            let (program, mut args) = terminal_invocation(Terminal::Cmux, &prepared(), Path::new("/work/x"), "标题", &cmux);
+            args[6] = open.to_string_lossy().into_owned();
             run_invocation(&program, &args).unwrap();
-            assert_eq!(std::fs::read_to_string(dir.path().join("calls")).unwrap(), "ping\nidentify\nping\nnew-workspace\nopen\n", "{identity}");
-        }
-    }
-
-    #[test]
-    fn cmux_send_failure_does_not_create_workspace_or_activate_app() {
-        for fail in ["send", "send-key"] {
-            let dir = tempfile::tempdir().unwrap();
-            let cmux = cmux_stub(dir.path(), FOCUSED_CMUX, fail);
-            let (program, mut args) = cmux_invocation(&prepared(), Path::new("/work/x"), "标题", &cmux).unwrap();
-            args[7] = dir.path().join("open").to_string_lossy().into_owned();
-            assert!(run_invocation(&program, &args).is_err());
-            let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
-            assert_eq!(calls, if fail == "send" { "ping\nidentify\ntop\nsend\n" } else { "ping\nidentify\ntop\nsend\nsend-key\n" });
-        }
-    }
-
-    #[test]
-    fn cmux_idle_check_uses_foreground_job_and_registered_shell_path() {
-        let mut top = idle_cmux_top();
-        assert!(cmux_shell_is_idle(&top, "focused-surface", "/bin/sh\n"));
-        assert!(!cmux_shell_is_idle(&top, "another-surface", "/bin/sh\n"));
-        assert!(!cmux_shell_is_idle(&top, "focused-surface", ""));
-        top_surface(&mut top)["processes"][0]["path"] = "/bin/cat".into();
-        top_surface(&mut top)["processes"][0]["name"] = "sh".into();
-        assert!(!cmux_shell_is_idle(&top, "focused-surface", "/bin/sh\n"));
-    }
-
-    #[test]
-    fn cmux_idle_check_distinguishes_background_and_foreground_children() {
-        let mut top = idle_cmux_top();
-        top_surface(&mut top)["processes"][0]["children"] = serde_json::json!([
-            {"pid": 43, "pgid": 43, "tpgid": 42, "path": "/bin/cat", "children": []}
-        ]);
-        assert!(cmux_shell_is_idle(&top, "focused-surface", "/bin/sh\n"));
-        top_surface(&mut top)["processes"][0]["children"][0]["pgid"] = 42.into();
-        assert!(!cmux_shell_is_idle(&top, "focused-surface", "/bin/sh\n"));
-    }
-
-    #[test]
-    fn cmux_idle_check_rejects_incomplete_or_unattributed_process_state() {
-        let mut top = idle_cmux_top();
-        top["sample"]["enumeration_complete"] = false.into();
-        assert!(!cmux_shell_is_idle(&top, "focused-surface", "/bin/sh\n"));
-        top["sample"]["enumeration_complete"] = true.into();
-        top_surface(&mut top)["foreground_pgids"] = serde_json::json!([]);
-        assert!(!cmux_shell_is_idle(&top, "focused-surface", "/bin/sh\n"));
-        top_surface(&mut top)["foreground_pgids"] = serde_json::json!([99]);
-        assert!(!cmux_shell_is_idle(&top, "focused-surface", "/bin/sh\n"));
-    }
-
-    #[test]
-    fn cmux_idle_check_resolves_registered_shell_symlinks() {
-        let dir = tempfile::tempdir().unwrap();
-        let binary = dir.path().join("shell-version");
-        let alias = dir.path().join("shell");
-        std::fs::write(&binary, "").unwrap();
-        std::os::unix::fs::symlink(&binary, &alias).unwrap();
-        let mut top = idle_cmux_top();
-        top_surface(&mut top)["processes"][0]["path"] = binary.to_string_lossy().into_owned().into();
-        assert!(cmux_shell_is_idle(&top, "focused-surface", alias.to_str().unwrap()));
-    }
-
-    #[test]
-    fn cmux_creates_workspace_when_focused_terminal_is_busy_or_unknown() {
-        for state in ["busy", "unavailable", "malformed"] {
-            let dir = tempfile::tempdir().unwrap();
-            let cmux = cmux_stub(dir.path(), FOCUSED_CMUX, if state == "unavailable" { "top" } else { "" });
-            let mut top = idle_cmux_top();
-            top_surface(&mut top)["processes"][0]["path"] = "/bin/cat".into();
-            std::fs::write(dir.path().join("top.json"), if state == "malformed" { "invalid JSON".into() } else { top.to_string() }).unwrap();
-            let (program, mut args) = cmux_invocation(&prepared(), Path::new("/work/x"), "标题", &cmux).unwrap();
-            args[6] = dir.path().join("open").to_string_lossy().into_owned();
-            run_invocation(&program, &args).unwrap();
-            assert_eq!(std::fs::read_to_string(dir.path().join("calls")).unwrap(), "ping\nidentify\ntop\nping\nnew-workspace\nopen\n", "{state}");
+            assert_eq!(std::fs::read_to_string(calls).unwrap(), "ping\nnew-workspace\nopen\n", "identify exit={exit_code}, output={identity}");
         }
     }
 
@@ -600,26 +382,6 @@ mod tests {
         let script = "/usr/bin/head -c 262144 /dev/zero & /usr/bin/head -c 262144 /dev/zero >&2; wait; exit 7";
         let error = invocation_output(Command::new("/bin/sh").args(["-c", script]), std::time::Duration::from_secs(3), true).unwrap_err().to_string();
         assert!(error.len() >= 262144, "stderr should be drained, got {} bytes", error.len());
-    }
-
-    #[test]
-    fn cmux_focus_query_failure_is_reported_without_launching() {
-        for (identity, fail) in [(FOCUSED_CMUX, "identify"), ("invalid JSON", "")] {
-            let dir = tempfile::tempdir().unwrap();
-            let cmux = cmux_stub(dir.path(), identity, fail);
-            assert!(cmux_invocation(&prepared(), Path::new("/work/x"), "标题", &cmux).is_err());
-            assert_eq!(std::fs::read_to_string(dir.path().join("calls")).unwrap(), "ping\nidentify\n");
-        }
-    }
-
-    #[test]
-    fn cmux_not_running_keeps_existing_startup_flow() {
-        let dir = tempfile::tempdir().unwrap();
-        let cmux = cmux_stub(dir.path(), FOCUSED_CMUX, "ping");
-        let (program, args) = cmux_invocation(&prepared(), Path::new("/work/x"), "标题", &cmux).unwrap();
-        assert_eq!(program, PathBuf::from("/bin/sh"));
-        assert_eq!(args[1], CMUX_SCRIPT);
-        assert_eq!(std::fs::read_to_string(dir.path().join("calls")).unwrap(), "ping\n");
     }
 
     /// 在临时应用目录下建一个应用；`cli` 为 true 时同时放入可执行的 cmux 命令行程序。
