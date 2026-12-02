@@ -2,7 +2,11 @@
 //! 或 `/bin/sh -c` 的位置参数传递，不拼进脚本源码。
 
 use std::ffi::OsStr;
+use std::io::{self, Read};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -106,6 +110,94 @@ if ! err=$("$cmux" ping 2>&1 >/dev/null); then
 fi
 "$cmux" new-workspace --cwd "$1" --command "$2" --name "$3" --focus true && exec "$open_app" -b com.cmuxterm.app"#;
 
+/// argv：cmux、窗口、工作区、surface、恢复命令、open。发送失败后不新建工作区，避免重复启动。
+const CMUX_FOCUSED_SCRIPT: &str = r#""$0" send --window "$1" --workspace "$2" --surface "$3" "$4" &&
+"$0" send-key --window "$1" --workspace "$2" --surface "$3" enter &&
+exec "$5" -b com.cmuxterm.app"#;
+
+/// 只复用当前选中且前台仅有 Shell 的终端；被占用或无法确认状态时新建工作区。
+/// 目标只查询一次，后续发送固定使用该 ID。前台作业信息不证明 Shell 输入行为空。
+pub(crate) fn cmux_invocation(prepared: &PreparedLaunch, cwd: &Path, title: &str, cmux_bin: &Path) -> Result<(PathBuf, Vec<String>)> {
+    let query = |args: &[&str]| {
+        let mut command = Command::new(cmux_bin);
+        command.args(args);
+        for key in ["CMUX_WORKSPACE_ID", "CMUX_SURFACE_ID", "CMUX_TAB_ID"] {
+            command.env_remove(key);
+        }
+        invocation_output(&mut command, TERMINAL_TIMEOUT, true)
+    };
+    let target = if run_invocation(cmux_bin, &["ping".into()]).is_ok() {
+        let output = query(&["identify", "--no-caller", "--id-format", "uuids", "--json"])?;
+        let context: serde_json::Value = serde_json::from_slice(&output).context(tr("无法解析 cmux 的焦点信息", "Cannot parse cmux focus information"))?;
+        let focused = &context["focused"];
+        match (focused["surface_type"].as_str(), focused["window_id"].as_str(), focused["workspace_id"].as_str(), focused["surface_id"].as_str()) {
+            (Some("terminal"), Some(window), Some(workspace), Some(surface)) if !window.is_empty() && !workspace.is_empty() && !surface.is_empty() => {
+                Some([window, workspace, surface].map(str::to_owned))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some([window, workspace, surface]) = target
+        && let Ok(output) = query(&["top", "--window", &window, "--workspace", &workspace, "--processes", "--id-format", "uuids", "--json"])
+        && let Ok(top) = serde_json::from_slice::<serde_json::Value>(&output)
+        && let Ok(shells) = std::fs::read_to_string("/etc/shells")
+        && cmux_shell_is_idle(&top, &surface, &shells)
+    {
+        return Ok((
+            PathBuf::from("/bin/sh"),
+            vec![
+                "-c".into(),
+                CMUX_FOCUSED_SCRIPT.into(),
+                cmux_bin.to_string_lossy().into_owned(),
+                window,
+                workspace,
+                surface,
+                prepared.command.clone(),
+                "/usr/bin/open".into(),
+            ],
+        ));
+    }
+    Ok(terminal_invocation(Terminal::Cmux, prepared, cwd, title, cmux_bin))
+}
+
+fn cmux_shell_is_idle(top: &serde_json::Value, surface_id: &str, shells: &str) -> bool {
+    if top["sample"]["enumeration_complete"] != true || top["sample"]["process_details"] != true {
+        return false;
+    }
+    let surface = top["windows"].as_array().into_iter().flatten()
+        .flat_map(|w| w["workspaces"].as_array().into_iter().flatten())
+        .flat_map(|w| w["panes"].as_array().into_iter().flatten())
+        .flat_map(|p| p["surfaces"].as_array().into_iter().flatten())
+        .find(|s| s["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(surface_id)));
+    let Some(surface) = surface.filter(|s| s["type"] == "terminal" && s["tty"].as_str().is_some_and(|tty| !tty.is_empty())) else { return false };
+    let Some(groups) = surface["foreground_pgids"].as_array() else { return false };
+    let [group] = groups.as_slice() else { return false };
+    let Some(group) = group.as_i64().filter(|group| *group > 0) else { return false };
+    let Some(processes) = surface["processes"].as_array() else { return false };
+    let mut pending: Vec<_> = processes.iter().collect();
+    let mut foreground = None;
+    while let Some(process) = pending.pop() {
+        if let Some(children) = process["children"].as_array() {
+            pending.extend(children);
+        }
+        if process["pgid"].as_i64() == Some(group) {
+            if foreground.is_some() {
+                return false;
+            }
+            foreground = Some(process);
+        }
+    }
+    let Some(process) = foreground else { return false };
+    if process["pid"].as_i64() != Some(group) || process["tpgid"].as_i64() != Some(group) {
+        return false;
+    }
+    let Some(path) = process["path"].as_str().and_then(|path| Path::new(path).canonicalize().ok()) else { return false };
+    shells.lines().map(str::trim).filter(|line| line.starts_with('/'))
+        .filter_map(|shell| Path::new(shell).canonicalize().ok()).any(|shell| shell == path)
+}
+
 /// 生成启动终端的程序与参数；`cmux_bin` 为已解析的 cmux 路径，仅 cmux 使用。
 pub fn terminal_invocation(
     terminal: Terminal,
@@ -148,43 +240,95 @@ pub fn terminal_invocation(
 /// 等待终端响应的上限；首次控制某个 App 时 macOS 可能弹出自动化授权并阻塞 osascript。
 pub const TERMINAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// 返回 (EOF, 是否读到数据)；非阻塞流暂时无数据时留待下一轮读取。
+fn read_output(stream: &mut UnixStream, output: &mut Vec<u8>) -> io::Result<(bool, bool)> {
+    let mut buffer = [0; 8192];
+    match stream.read(&mut buffer) {
+        Ok(0) => Ok((true, false)),
+        Ok(n) => {
+            output.extend_from_slice(&buffer[..n]);
+            Ok((false, true))
+        }
+        Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => Ok((false, false)),
+        Err(e) => Err(e),
+    }
+}
+
+fn invocation_output(command: &mut Command, timeout: std::time::Duration, capture_stdout: bool) -> Result<Vec<u8>> {
+    let deadline = std::time::Instant::now() + timeout;
+    let (mut stdout, target) = if capture_stdout {
+        let (reader, writer) = UnixStream::pair().context(tr("创建终端输出通道失败", "Failed to create terminal output channel"))?;
+        reader.set_nonblocking(true).context(tr("创建终端输出通道失败", "Failed to create terminal output channel"))?;
+        (Some(reader), std::process::Stdio::from(OwnedFd::from(writer)))
+    } else {
+        (None, std::process::Stdio::null())
+    };
+    let (mut stderr, writer) = UnixStream::pair().context(tr("创建终端输出通道失败", "Failed to create terminal output channel"))?;
+    stderr.set_nonblocking(true).context(tr("创建终端输出通道失败", "Failed to create terminal output channel"))?;
+    let program = PathBuf::from(command.get_program());
+    let spawned = command
+        .stdin(std::process::Stdio::null())
+        .stdout(target)
+        .stderr(std::process::Stdio::from(OwnedFd::from(writer)))
+        .spawn();
+    // Command 会保留写端供再次 spawn 使用；关闭父进程的副本，读端才能收到 EOF。
+    command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let mut child = spawned
+        .with_context(|| crate::t!("启动终端失败：无法执行 {}", "Failed to start the terminal: cannot run {}", program.display()))?;
+    let timed_out = || anyhow!(crate::t!(
+        "终端在 {} 秒内没有响应，可能正在等待 macOS 的自动化授权。请在系统弹窗中允许后重试，或使用复制的命令",
+        "The terminal did not respond within {} seconds; it may be waiting for macOS automation permission. Allow it in the system prompt and try again, or use the copied command",
+        timeout.as_secs().max(1)
+    ));
+    let mut output = Vec::new();
+    let mut errors = Vec::new();
+    let mut stdout_done = !capture_stdout;
+    let mut stderr_done = false;
+    let mut status = None;
+    let result: Result<_> = (|| {
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err(timed_out());
+            }
+            let mut progressed = false;
+            if !stdout_done && let Some(stream) = stdout.as_mut() {
+                let (done, read) = read_output(stream, &mut output).context(tr("读取终端输出失败", "Failed to read terminal output"))?;
+                stdout_done = done;
+                progressed |= done || read;
+            }
+            if !stderr_done {
+                match read_output(&mut stderr, &mut errors) {
+                    Ok((done, read)) => { stderr_done = done; progressed |= done || read; }
+                    Err(_) => { stderr_done = true; progressed = true; }
+                }
+            }
+            if status.is_none() {
+                status = child.try_wait()?;
+            }
+            if let Some(status) = &status && stdout_done {
+                if status.success() {
+                    return Ok(output);
+                }
+                if stderr_done {
+                    let stderr = String::from_utf8(errors).unwrap_or_default();
+                    bail!("{}", crate::t!("启动终端失败：{}", "Failed to start the terminal: {}", stderr.trim()));
+                }
+            }
+            if !progressed {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    })();
+    if result.is_err() && status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
 /// 带超时执行启动程序，超时后结束子进程并返回说明。
 pub fn run_invocation_with_timeout(program: &Path, args: &[String], timeout: std::time::Duration) -> Result<()> {
-    use std::io::Read;
-    let mut child = std::process::Command::new(program)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .with_context(|| crate::t!("启动终端失败：无法执行 {}", "Failed to start the terminal: cannot run {}", program.display()))?;
-    let deadline = std::time::Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!(
-                "{}",
-                crate::t!(
-                    "终端在 {} 秒内没有响应，可能正在等待 macOS 的自动化授权。请在系统弹窗中允许后重试，或使用复制的命令",
-                    "The terminal did not respond within {} seconds; it may be waiting for macOS automation permission. Allow it in the system prompt and try again, or use the copied command",
-                    timeout.as_secs().max(1)
-                )
-            );
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    };
-    if !status.success() {
-        let mut stderr = String::new();
-        if let Some(mut pipe) = child.stderr.take() {
-            let _ = pipe.read_to_string(&mut stderr);
-        }
-        bail!("{}", crate::t!("启动终端失败：{}", "Failed to start the terminal: {}", stderr.trim()));
-    }
-    Ok(())
+    invocation_output(Command::new(program).args(args), timeout, false).map(|_| ())
 }
 
 /// 执行启动程序，最多等待 `TERMINAL_TIMEOUT`；非零退出时返回包含 stderr 的错误。
@@ -241,6 +385,241 @@ mod tests {
         let got = std::fs::read_to_string(&log).unwrap();
         let expected = ["new-workspace", "--cwd", cwd.to_str().unwrap(), "--command", "/bin/sh /data/launch/0123456789abcdef.sh", "--name", title, "--focus", "true"];
         assert_eq!(got.lines().collect::<Vec<_>>(), expected);
+    }
+
+    const FOCUSED_CMUX: &str = r#"{
+        "caller": {"window_id":"caller-window","workspace_id":"caller-workspace","surface_id":"caller-surface"},
+        "focused": {"surface_type":"terminal","window_id":"focused-window","workspace_id":"focused-workspace","surface_id":"focused-surface"}
+    }"#;
+
+    fn idle_cmux_top() -> serde_json::Value {
+        serde_json::json!({
+            "sample": {"enumeration_complete": true, "process_details": true},
+            "windows": [{"workspaces": [{"panes": [{"surfaces": [{
+                "id": "focused-surface", "type": "terminal", "tty": "ttys007",
+                "foreground_pgids": [42],
+                "processes": [{"pid": 42, "pgid": 42, "tpgid": 42, "path": "/bin/sh", "children": []}]
+            }]}]}]}]
+        })
+    }
+
+    fn top_surface(top: &mut serde_json::Value) -> &mut serde_json::Value {
+        &mut top["windows"][0]["workspaces"][0]["panes"][0]["surfaces"][0]
+    }
+
+    fn cmux_stub(dir: &Path, identity: &str, fail: &str) -> PathBuf {
+        let cmux = dir.join("cmux");
+        let calls = super::super::sh_quote(dir.join("calls").to_str().unwrap());
+        let args = super::super::sh_quote(dir.join("args").to_str().unwrap());
+        std::fs::write(dir.join("top.json"), idle_cmux_top().to_string()).unwrap();
+        stub(&cmux, &format!(
+            "printf '%s\\n' \"$1\" >> {calls}\n\
+             if [ \"$1\" = {fail} ]; then echo failed >&2; exit 7; fi\n\
+             case \"$1\" in\n\
+               ping) exit 0 ;;\n\
+               identify)\n\
+                 [ -z \"${{CMUX_WORKSPACE_ID-}}${{CMUX_SURFACE_ID-}}${{CMUX_TAB_ID-}}\" ] || exit 8\n\
+                 printf '%s\\n' {identity}\n\
+                 exit 0 ;;\n\
+               top)\n\
+                 [ -z \"${{CMUX_WORKSPACE_ID-}}${{CMUX_SURFACE_ID-}}${{CMUX_TAB_ID-}}\" ] || exit 8\n\
+                 printf '%s\\000' \"$@\" > {top_args}\n\
+                 cat {top}\n\
+                 exit $? ;;\n\
+             esac\n\
+             printf '%s\\000' \"$@\" >> {args}\n",
+            fail = super::super::sh_quote(fail), identity = super::super::sh_quote(identity),
+            top = super::super::sh_quote(dir.join("top.json").to_str().unwrap()),
+            top_args = super::super::sh_quote(dir.join("top-args").to_str().unwrap()),
+        ));
+        stub(&dir.join("open"), &format!("printf 'open\\n' >> {calls}\n"));
+        cmux
+    }
+
+    #[test]
+    fn cmux_reuses_focused_terminal_and_pins_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmux = cmux_stub(dir.path(), FOCUSED_CMUX, "");
+        let mut launch = prepared();
+        launch.command = format!("/bin/sh '/data/it's \"quoted\" $(touch {}) `bad`.sh'", dir.path().join("injected").display());
+        let (program, mut args) = cmux_invocation(&launch, Path::new("/work/x"), "标题", &cmux).unwrap();
+        args[7] = dir.path().join("open").to_string_lossy().into_owned();
+        run_invocation(&program, &args).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("calls")).unwrap(), "ping\nidentify\ntop\nsend\nsend-key\nopen\n");
+        let top_args = std::fs::read(dir.path().join("top-args")).unwrap();
+        assert_eq!(top_args, b"top\0--window\0focused-window\0--workspace\0focused-workspace\0--processes\0--id-format\0uuids\0--json\0");
+        let sent = std::fs::read(dir.path().join("args")).unwrap();
+        let got: Vec<_> = sent.split(|b| *b == 0).filter(|v| !v.is_empty()).map(|v| std::str::from_utf8(v).unwrap()).collect();
+        assert_eq!(got, [
+            "send", "--window", "focused-window", "--workspace", "focused-workspace", "--surface", "focused-surface", &launch.command,
+            "send-key", "--window", "focused-window", "--workspace", "focused-workspace", "--surface", "focused-surface", "enter",
+        ]);
+        assert!(!dir.path().join("injected").exists());
+    }
+
+    #[test]
+    fn cmux_creates_workspace_without_usable_focused_terminal() {
+        for identity in [
+            "{}",
+            r#"{"focused":null}"#,
+            r#"{"focused":{"surface_type":"browser","window_id":"w","workspace_id":"ws","surface_id":"s"}}"#,
+            r#"{"focused":{"surface_type":"terminal","window_id":"w","workspace_id":"ws"}}"#,
+            r#"{"focused":{"surface_type":"terminal","window_id":"w","workspace_id":"ws","surface_id":""}}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let cmux = cmux_stub(dir.path(), identity, "");
+            let (program, mut args) = cmux_invocation(&prepared(), Path::new("/work/x"), "标题", &cmux).unwrap();
+            args[6] = dir.path().join("open").to_string_lossy().into_owned();
+            run_invocation(&program, &args).unwrap();
+            assert_eq!(std::fs::read_to_string(dir.path().join("calls")).unwrap(), "ping\nidentify\nping\nnew-workspace\nopen\n", "{identity}");
+        }
+    }
+
+    #[test]
+    fn cmux_send_failure_does_not_create_workspace_or_activate_app() {
+        for fail in ["send", "send-key"] {
+            let dir = tempfile::tempdir().unwrap();
+            let cmux = cmux_stub(dir.path(), FOCUSED_CMUX, fail);
+            let (program, mut args) = cmux_invocation(&prepared(), Path::new("/work/x"), "标题", &cmux).unwrap();
+            args[7] = dir.path().join("open").to_string_lossy().into_owned();
+            assert!(run_invocation(&program, &args).is_err());
+            let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+            assert_eq!(calls, if fail == "send" { "ping\nidentify\ntop\nsend\n" } else { "ping\nidentify\ntop\nsend\nsend-key\n" });
+        }
+    }
+
+    #[test]
+    fn cmux_idle_check_uses_foreground_job_and_registered_shell_path() {
+        let mut top = idle_cmux_top();
+        assert!(cmux_shell_is_idle(&top, "focused-surface", "/bin/sh\n"));
+        assert!(!cmux_shell_is_idle(&top, "another-surface", "/bin/sh\n"));
+        assert!(!cmux_shell_is_idle(&top, "focused-surface", ""));
+        top_surface(&mut top)["processes"][0]["path"] = "/bin/cat".into();
+        top_surface(&mut top)["processes"][0]["name"] = "sh".into();
+        assert!(!cmux_shell_is_idle(&top, "focused-surface", "/bin/sh\n"));
+    }
+
+    #[test]
+    fn cmux_idle_check_distinguishes_background_and_foreground_children() {
+        let mut top = idle_cmux_top();
+        top_surface(&mut top)["processes"][0]["children"] = serde_json::json!([
+            {"pid": 43, "pgid": 43, "tpgid": 42, "path": "/bin/cat", "children": []}
+        ]);
+        assert!(cmux_shell_is_idle(&top, "focused-surface", "/bin/sh\n"));
+        top_surface(&mut top)["processes"][0]["children"][0]["pgid"] = 42.into();
+        assert!(!cmux_shell_is_idle(&top, "focused-surface", "/bin/sh\n"));
+    }
+
+    #[test]
+    fn cmux_idle_check_rejects_incomplete_or_unattributed_process_state() {
+        let mut top = idle_cmux_top();
+        top["sample"]["enumeration_complete"] = false.into();
+        assert!(!cmux_shell_is_idle(&top, "focused-surface", "/bin/sh\n"));
+        top["sample"]["enumeration_complete"] = true.into();
+        top_surface(&mut top)["foreground_pgids"] = serde_json::json!([]);
+        assert!(!cmux_shell_is_idle(&top, "focused-surface", "/bin/sh\n"));
+        top_surface(&mut top)["foreground_pgids"] = serde_json::json!([99]);
+        assert!(!cmux_shell_is_idle(&top, "focused-surface", "/bin/sh\n"));
+    }
+
+    #[test]
+    fn cmux_idle_check_resolves_registered_shell_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("shell-version");
+        let alias = dir.path().join("shell");
+        std::fs::write(&binary, "").unwrap();
+        std::os::unix::fs::symlink(&binary, &alias).unwrap();
+        let mut top = idle_cmux_top();
+        top_surface(&mut top)["processes"][0]["path"] = binary.to_string_lossy().into_owned().into();
+        assert!(cmux_shell_is_idle(&top, "focused-surface", alias.to_str().unwrap()));
+    }
+
+    #[test]
+    fn cmux_creates_workspace_when_focused_terminal_is_busy_or_unknown() {
+        for state in ["busy", "unavailable", "malformed"] {
+            let dir = tempfile::tempdir().unwrap();
+            let cmux = cmux_stub(dir.path(), FOCUSED_CMUX, if state == "unavailable" { "top" } else { "" });
+            let mut top = idle_cmux_top();
+            top_surface(&mut top)["processes"][0]["path"] = "/bin/cat".into();
+            std::fs::write(dir.path().join("top.json"), if state == "malformed" { "invalid JSON".into() } else { top.to_string() }).unwrap();
+            let (program, mut args) = cmux_invocation(&prepared(), Path::new("/work/x"), "标题", &cmux).unwrap();
+            args[6] = dir.path().join("open").to_string_lossy().into_owned();
+            run_invocation(&program, &args).unwrap();
+            assert_eq!(std::fs::read_to_string(dir.path().join("calls")).unwrap(), "ping\nidentify\ntop\nping\nnew-workspace\nopen\n", "{state}");
+        }
+    }
+
+    #[test]
+    fn captured_query_output_handles_large_responses_and_timeout() {
+        let output = invocation_output(Command::new("/usr/bin/head").args(["-c", "262144", "/dev/zero"]), std::time::Duration::from_secs(3), true).unwrap();
+        assert_eq!(output.len(), 262144);
+        let start = std::time::Instant::now();
+        assert!(invocation_output(Command::new("/bin/sleep").arg("30"), std::time::Duration::from_millis(100), true).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[test]
+    fn output_deadline_covers_handles_inherited_by_descendants() {
+        for (stream, capture_stdout) in [("stdout", true), ("stderr", true), ("stderr", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let pid_file = dir.path().join("holder.pid");
+            let redirect = if stream == "stdout" { "2>/dev/null" } else { ">/dev/null" };
+            let script = format!(
+                "/bin/sleep 2 {redirect} & holder_pid=$!; printf '%s' \"$holder_pid\" > {}; printf done; printf failure >&2; exit {}",
+                super::super::sh_quote(pid_file.to_str().unwrap()), if stream == "stdout" { 0 } else { 7 },
+            );
+            let start = std::time::Instant::now();
+            let result = invocation_output(Command::new("/bin/sh").args(["-c", &script]), std::time::Duration::from_millis(100), capture_stdout);
+            let elapsed = start.elapsed();
+            let pid: u32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+            let _ = Command::new("/bin/kill").arg(pid.to_string()).output();
+            assert!(result.is_err(), "{stream}: expected a timeout");
+            assert!(elapsed < std::time::Duration::from_secs(1), "{stream}: {elapsed:?}");
+        }
+    }
+
+    #[test]
+    fn successful_command_does_not_wait_for_inherited_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("holder.pid");
+        let script = format!(
+            "/bin/sleep 5 >/dev/null & holder_pid=$!; printf '%s' \"$holder_pid\" > {}; printf done",
+            super::super::sh_quote(pid_file.to_str().unwrap()),
+        );
+        let start = std::time::Instant::now();
+        let result = invocation_output(Command::new("/bin/sh").args(["-c", &script]), std::time::Duration::from_secs(2), true);
+        let elapsed = start.elapsed();
+        let pid: u32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        let _ = Command::new("/bin/kill").arg(pid.to_string()).output();
+        assert_eq!(result.unwrap(), b"done");
+        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+    }
+
+    #[test]
+    fn large_stdout_and_stderr_are_drained_before_failure() {
+        let script = "/usr/bin/head -c 262144 /dev/zero & /usr/bin/head -c 262144 /dev/zero >&2; wait; exit 7";
+        let error = invocation_output(Command::new("/bin/sh").args(["-c", script]), std::time::Duration::from_secs(3), true).unwrap_err().to_string();
+        assert!(error.len() >= 262144, "stderr should be drained, got {} bytes", error.len());
+    }
+
+    #[test]
+    fn cmux_focus_query_failure_is_reported_without_launching() {
+        for (identity, fail) in [(FOCUSED_CMUX, "identify"), ("invalid JSON", "")] {
+            let dir = tempfile::tempdir().unwrap();
+            let cmux = cmux_stub(dir.path(), identity, fail);
+            assert!(cmux_invocation(&prepared(), Path::new("/work/x"), "标题", &cmux).is_err());
+            assert_eq!(std::fs::read_to_string(dir.path().join("calls")).unwrap(), "ping\nidentify\n");
+        }
+    }
+
+    #[test]
+    fn cmux_not_running_keeps_existing_startup_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmux = cmux_stub(dir.path(), FOCUSED_CMUX, "ping");
+        let (program, args) = cmux_invocation(&prepared(), Path::new("/work/x"), "标题", &cmux).unwrap();
+        assert_eq!(program, PathBuf::from("/bin/sh"));
+        assert_eq!(args[1], CMUX_SCRIPT);
+        assert_eq!(std::fs::read_to_string(dir.path().join("calls")).unwrap(), "ping\n");
     }
 
     /// 在临时应用目录下建一个应用；`cli` 为 true 时同时放入可执行的 cmux 命令行程序。
