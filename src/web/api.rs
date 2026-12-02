@@ -19,7 +19,7 @@ use crate::t;
 use crate::index::search::{CleanupFilter, MATCHING_LIMIT, SearchQuery, SearchSort};
 use crate::index::{IndexedSession, Index, STATUS_ACTIVE, STATUS_MISSING, STATUS_TRASHED};
 use crate::launch::gemini::{GeminiEnv, gemini_launch_plan, retention_disabled};
-use crate::launch::terminal::{app_dirs, find_cmux, run_invocation, terminal_invocation, terminal_problem};
+use crate::launch::terminal::{app_dirs, cmux_invocation, find_cmux, run_invocation, terminal_invocation, terminal_problem};
 use crate::launch::{LaunchPlan, PreparedLaunch, prepare, resolve_launch};
 use crate::model::{Agent, Block, Message};
 use crate::render::{Completeness, TOOL_LIMIT_BYTES, export_file_name, export_zip, handoff_prompt, render_json, render_markdown, write_handoff};
@@ -409,7 +409,7 @@ fn build_launch(
 fn open_terminal(state: &AppState, prepared: &PreparedLaunch, cwd: &Path, title: &str) -> Option<String> {
     let terminal = state.0.config.read().map(|c| c.terminal).unwrap_or_default();
     let invocation = if terminal == Terminal::Cmux {
-        find_cmux(&std::env::var_os("PATH").unwrap_or_default(), &app_dirs()).map(|cmux| terminal_invocation(terminal, prepared, cwd, title, &cmux))
+        find_cmux(&std::env::var_os("PATH").unwrap_or_default(), &app_dirs()).map(|cmux| cmux_invocation(prepared, cwd, title, &cmux))
     } else {
         Ok(terminal_invocation(terminal, prepared, cwd, title, Path::new("")))
     };
